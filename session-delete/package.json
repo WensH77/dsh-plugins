@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-session-delete",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "删除会话：已归档会话的右键菜单里，在「取消归档」下面多一项「删除会话」，确认后把该会话的本机历史（日志目录、投影缓存、指向它的定时任务、工作区账本条目）真正删掉",
   "type": "module",
   "main": "lib/index.js",

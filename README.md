@@ -93,8 +93,8 @@ node --test context-xray/test/smoke.mjs              # context-xray（22 项：�
 node dsh-version-check/test/smoke.mjs                # dsh-version-check 契约快照 + client 渲染（189 项）
 node graceful-inject/test/smoke.mjs                  # 宿主端（184 项：续跑判定/监工打断+汇报+续跑（含是否有半路工具）/来源前缀/信任判定/10 秒节流/装配面）
 node graceful-inject/test/client-smoke.mjs           # 浏览器端（43 项：槽位/开关探测/真实渲染/POST/节流文案）
-node session-delete/test/smoke.mjs                   # 宿主端（44 项：端点门禁/删除覆盖面/老布局/幂等）
-node session-delete/test/client-smoke.mjs            # 浏览器端（74 项：注册面/菜单落位/确认框渲染/成功与失败链路/错误码/Esc）
+node session-delete/test/smoke.mjs                   # 宿主端（58 项：门禁/删除覆盖面/先磁盘后账本/幂等重试/老布局）
+node session-delete/test/client-smoke.mjs            # 浏览器端（76 项：注册面/菜单落位/确认框渲染/成功与失败链路/错误码/Esc）
 node --check dsh-version-check/lib/index.js dsh-version-check/lib/client.js
 ```
 

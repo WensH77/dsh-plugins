@@ -67,7 +67,8 @@ window.__ModuleLoader__.load({
 			'dialog.untitled': '未命名会话',
 			'dialog.remote': '只接受本部署页面发来的请求',
 			'dialog.badSession': '这个会话 ID 不受支持',
-			'toast.deleted': '已删除会话「{title}」'
+			'toast.deleted': '已删除会话「{title}」',
+			'toast.deletedLoaded': '已删除会话「{title}」；它还挂在本次运行里，重启 dsh web 后会从列表消失'
 		};
 		const en = {
 			'menu.deleteSession': 'Delete session',
@@ -85,7 +86,8 @@ window.__ModuleLoader__.load({
 			'dialog.untitled': 'Untitled session',
 			'dialog.remote': 'Only requests from this deployment are accepted',
 			'dialog.badSession': 'This session id is not supported',
-			'toast.deleted': 'Deleted session “{title}”'
+			'toast.deleted': 'Deleted session “{title}”',
+			'toast.deletedLoaded': 'Deleted session “{title}”. It is still loaded in this run; restart dsh web and it disappears from the list.'
 		};
 
 		// ── glyph：垃圾桶（16px outline，与菜单其它图标同一套线） ──────────────
@@ -270,7 +272,7 @@ window.__ModuleLoader__.load({
 							return;
 						}
 						close();
-						notify(t('toast.deleted', { title }), true);
+						notify(t(body?.stillLoaded === true ? 'toast.deletedLoaded' : 'toast.deleted', { title }), true);
 						void ctx.sessions.refresh().catch((error) => {
 							console.warn('session-delete: 刷新会话列表失败', error);
 						});

@@ -275,7 +275,19 @@ function createDeleteHandler(ctx) {
       sendJson(res, 503, { ok: false, code: 'registry-unavailable', message: 'the workspace registry is not available' });
       return;
     }
-    if (!registry.archivedSessionIds.includes(sessionId)) {
+
+    let directories;
+    try {
+      directories = await findSessionDirs(sessionsRoot(ctx), sessionId);
+    } catch (error) {
+      ctx.logger?.warn?.(`session-delete: 查找会话目录失败（${sessionId}）：${String(error)}`);
+      sendJson(res, 500, { ok: false, code: 'internal', message: 'the session history could not be deleted' });
+      return;
+    }
+
+    // 已归档才删。例外：磁盘上已经没有这个会话的目录——那是上一次删到一半留下的现场，
+    // 允许再调一次把账本收干净（幂等重试）。
+    if (!registry.archivedSessionIds.includes(sessionId) && directories.length > 0) {
       sendJson(res, 409, { ok: false, code: 'not-archived', message: 'only archived sessions can be deleted' });
       return;
     }
@@ -285,15 +297,26 @@ function createDeleteHandler(ctx) {
       return;
     }
     try {
+      // 先删不可逆的东西，再动账本：只要账本还没改，中途失败就还能原样重试。
+      for (const directory of directories) await rm(directory, { recursive: true, force: true });
+      const projectionCache = await removeProjectionCache(dshHome(), sessionId);
       const schedules = await removeSchedules(ctx, sessionId);
-      await registry.unarchiveSession(sessionId);
       await registry.unpinSession(sessionId);
       const workspaces = await detachFromWorkspaces(registry, sessionId);
-      const home = dshHome();
-      const projectionCache = await removeProjectionCache(home, sessionId);
-      const directories = await findSessionDirs(sessionsRoot(ctx), sessionId);
-      for (const directory of directories) await rm(directory, { recursive: true, force: true });
-      sendJson(res, 200, { ok: true, sessionId, directories, projectionCache, workspaces, schedules });
+      // 「还活在本进程里」时不能取消归档：sessionQuery 会把活着的会话列进 session.list，
+      // 取消归档会让它以「未分组」的活会话重新出现（0.1.0 的 bug）。保持归档，它被归组
+      // 过滤排除，只在「已归档」筛选里留一行；重启后自动消失。
+      const stillLoaded = typeof ctx.get === 'function' && ctx.get('sessions')?.get?.(sessionId) !== undefined;
+      if (!stillLoaded) await registry.unarchiveSession(sessionId);
+      sendJson(res, 200, {
+        ok: true,
+        sessionId,
+        directories,
+        projectionCache,
+        workspaces,
+        schedules,
+        stillLoaded
+      });
     } catch (error) {
       ctx.logger?.warn?.(`session-delete: 删除会话 '${sessionId}' 失败：${String(error)}`);
       // 失败细节（可能含绝对路径）只进宿主日志，浏览器端一律按 code 换成自己的文案。

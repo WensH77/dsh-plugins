@@ -422,6 +422,20 @@ function mountDialog(harness, storeValue) {
   checkEqual('重渲染后不再显示确认框', mini.tree, null);
 }
 
+// ── 6.5 会话还挂在进程里：提示要重启才从列表消失 ───────────────────────────
+{
+  const harness = createHarness({
+    archivedSessionIds: [SESSION],
+    fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ ok: true, stillLoaded: true }) })
+  });
+  harness.loaded.apply(harness.ctx);
+  const { mini, registered } = harness;
+  mountDialog(harness, { sessionId: SESSION, displayTitle: '旧会话' });
+  await findAll(mini.tree, 'button')[1].props.onClick();
+  checkEqual('stillLoaded 时用另一条提示', registered.notices[0]?.text.startsWith('toast.deletedLoaded'), true);
+  check('提示里带会话标题', registered.notices[0].text.includes('"title":"旧会话"'));
+}
+
 // ── 7. 失败链路：宿主错误码 → 本地化文案，确认框留着 ───────────────────────
 {
   const harness = createHarness({

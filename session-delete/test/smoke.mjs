@@ -110,7 +110,7 @@ function makeCtx(options = {}) {
             return undefined;
           }
         };
-        case 'sessionPersistence': return { config: { root: sessionsRoot } };
+        case 'sessionPersistence': return { config: { root: options.root ?? sessionsRoot } };
         case 'schedule': return options.schedule === null ? undefined : schedule;
         default: return undefined;
       }
@@ -166,19 +166,26 @@ async function callDelete(ctx, request) {
   checkEqual('非法 id 的失败码', result.body?.code, 'bad-session');
 }
 {
+  const dir = seedSession();
   const { ctx } = makeCtx({ archived: [OTHER] });
   const result = await callDelete(ctx, makeReq());
   checkEqual('未归档会话被拒', result.status, 409);
   checkEqual('未归档的失败码', result.body?.code, 'not-archived');
+  check('被拒时目录原样保留', existsSync(dir));
 }
 {
   // 归档一个正在用的会话后，它仍留在进程内（写租约不释放）——这条不能拒，否则
-  // 「刚归档 → 马上删」就走不通。
+  // 「刚归档 → 马上删」就走不通。但它还活着时不能取消归档，否则会以「未分组」冒出来。
   const dir = seedSession();
-  const { ctx } = makeCtx({ live: true });
+  const cache = join(projcacheDir, `${SESSION}.json`);
+  const { ctx, calls } = makeCtx({ live: true });
   const result = await callDelete(ctx, makeReq());
   checkEqual('已加载但空闲的会话可以删', result.status, 200);
   check('已加载会话的目录也删掉了', !existsSync(dir));
+  check('已加载会话的投影缓存也删掉了', !existsSync(cache));
+  checkEqual('报告 stillLoaded', result.body?.stillLoaded, true);
+  check('还活着时**不**取消归档', !calls.some(([kind]) => kind === 'unarchive'));
+  check('仍然从工作区摘掉', calls.some(([kind]) => kind === 'detach'));
 }
 {
   const { ctx } = makeCtx({ agent: 'running' });
@@ -189,10 +196,11 @@ async function callDelete(ctx, request) {
 {
   // 会话被某个窗口打开着但空闲（Agent 存在、status=idle）：可以删。
   const dir = seedSession();
-  const { ctx } = makeCtx({ agent: 'idle' });
+  const { ctx, calls } = makeCtx({ agent: 'idle' });
   const result = await callDelete(ctx, makeReq());
   checkEqual('挂着空闲 Agent 的会话可以删', result.status, 200);
   check('空闲 Agent 会话的目录也删掉了', !existsSync(dir));
+  check('空闲 Agent 不妨碍取消归档', calls.some(([kind]) => kind === 'unarchive'));
 }
 {
   const { ctx } = makeCtx();
@@ -222,6 +230,7 @@ async function callDelete(ctx, request) {
   check('会话目录已删', !existsSync(dir));
   check('投影缓存已删', !existsSync(cache));
   checkEqual('报告清掉了投影缓存', result.body?.projectionCache, true);
+  checkEqual('报告 stillLoaded 为 false', result.body?.stillLoaded, false);
   check('调了 unarchiveSession', calls.some(([kind]) => kind === 'unarchive'));
   check('调了 unpinSession', calls.some(([kind]) => kind === 'unpin'));
   check('调了 detachSession', calls.some(([kind]) => kind === 'detach'));
@@ -244,6 +253,27 @@ async function callDelete(ctx, request) {
   checkEqual('没有目录时仍返回 200', result.status, 200);
   checkEqual('目录列表为空', result.body?.directories?.length, 0);
   check('仍清工作区账本', calls.some(([kind]) => kind === 'unarchive') && calls.some(([kind]) => kind === 'detach'));
+}
+
+// ── 5.5 归档记录还在、磁盘已空：允许再调一次把账本收干净（幂等重试）──────────
+{
+  const { ctx, calls } = makeCtx({ archived: [] });
+  const result = await callDelete(ctx, makeReq());
+  checkEqual('没有目录时不再要求已归档', result.status, 200);
+  checkEqual('目录列表为空', result.body?.directories?.length, 0);
+  check('重试也会清账本', calls.some(([kind]) => kind === 'detach'));
+}
+
+// ── 5.6 读目录失败：500，且账本一个都没动（可原样重试）──────────────────────
+{
+  const brokenRoot = join(home, 'sessions-broken');
+  writeFileSync(brokenRoot, 'not a directory');
+  const { ctx, calls } = makeCtx({ root: brokenRoot });
+  const result = await callDelete(ctx, makeReq());
+  checkEqual('读目录失败回 500', result.status, 500);
+  checkEqual('失败码', result.body?.code, 'internal');
+  check('失败时没动 unarchive', !calls.some(([kind]) => kind === 'unarchive'));
+  check('失败时没动 detach', !calls.some(([kind]) => kind === 'detach'));
 }
 
 // ── 6. schedule 服务不存在时跳过清理 ────────────────────────────────────────
