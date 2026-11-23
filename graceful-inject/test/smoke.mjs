@@ -167,9 +167,14 @@ function makeAgent({ events = [], header = {}, status = 'idle', seen } = {}) {
   const resume = continueMessage();
   check('续跑正文与监工共用同一句来源前缀', resume?.content?.[0]?.text === BODY && BODY === NOTICE_PREFIX + RESUME_TEXT, JSON.stringify(resume?.content));
   check('续跑正文以来源说明开头', resume?.content?.[0]?.text?.startsWith('这条通知来自插件「优雅注入」'), JSON.stringify(resume?.content?.[0]?.text));
-  check('续跑正文仍是「继续」', RESUME_TEXT === '继续' && BODY === NOTICE_PREFIX + '继续', JSON.stringify(BODY));
+  check('续跑正文说明服务中断', RESUME_TEXT.startsWith('因为服务中断') && BODY === NOTICE_PREFIX + RESUME_TEXT, JSON.stringify(BODY));
+  check('续跑正文点名子代理唤起方式', RESUME_TEXT.includes('list_agents') && RESUME_TEXT.includes('send_message'), JSON.stringify(RESUME_TEXT));
   check('续跑来源是 graceful-inject 而不是 user', resume?.source?.kind === SOURCE_KIND && SOURCE_KIND === 'graceful-inject', JSON.stringify(resume?.source));
-  check('续跑带 notice 摘要', resume?.source?.form === 'notice' && resume?.source?.summary === BODY);
+  // 正文变长后宿主会把摘要截断成前缀 + 省略号，所以这里断言「是正文的前缀」而不是全等。
+  check('续跑带 notice 摘要', resume?.source?.form === 'notice'
+    && typeof resume?.source?.summary === 'string'
+    && resume.source.summary.startsWith('这条通知来自插件「优雅注入」')
+    && BODY.startsWith(resume.source.summary.replace(/…$/u, '')));
 
   const supervise = superviseMessage();
   check('监工正文逐字匹配', supervise?.content?.[0]?.text === NOTICE_PREFIX + '汇报当前任务进度', JSON.stringify(supervise?.content));

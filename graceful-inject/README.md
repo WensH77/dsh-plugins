@@ -4,7 +4,7 @@
 
 | 功能 | 开关 | 做什么 |
 |---|---|---|
-| **续跑**（resume） | `resume` | 上一轮没跑完的会话在宿主启动后自动投递一条「这条通知来自插件「优雅注入」…，继续」。两种没跑完的形态都认：被强杀 / 崩溃留下的未闭合轮次，以及正常重启（Ctrl-C / SIGTERM）时宿主 dispose 补的 `aborted/disposed` 收尾。宿主启动时会后台接管这些会话，**不需要先点开那个会话** |
+| **续跑**（resume） | `resume` | 上一轮没跑完的会话在宿主启动后自动投递一条「这条通知来自插件「优雅注入」…，因为服务中断，上一轮回复停下了，请继续执行任务。可能有子代理没处理完……」。两种没跑完的形态都认：被强杀 / 崩溃留下的未闭合轮次，以及正常重启（Ctrl-C / SIGTERM）时宿主 dispose 补的 `aborted/disposed` 收尾。正文会点名用 `list_agents` + `send_message` 把没处理完的子代理唤起，宿主启动时会后台接管这些会话，**不需要先点开那个会话** |
 | **监工**（supervise） | `supervise` | 会话标题栏出现一个秒表图标，点一下打断当前步骤、注入「…汇报当前任务进度」，再自动排一条「接着做完被打断的任务」把它接回去 |
 
 两者共用一条通道：宿主往会话里投递一条**带自定义来源**的消息，聊天里能看出它不是用户
@@ -93,11 +93,14 @@
 3. **会话被打开/恢复时**（`agent/created`）：直接读该会话在内存里的事件（`session.ownEvents()`），
    取最后一条 `turn/end` 的 reason。
 4. 只有 reason 是 `interrupted` 时才投递一条消息（`agent/created` 这条路；启动扫描那条路还认
-   `aborted/disposed`，见上节），正文和监工共用同一句来源说明：
+   `aborted/disposed`，见上节），正文和监工共用同一句来源说明，后面接服务中断与子代理唤起的说明：
 
    ```js
    agent.followup(createUserMessage({
-     content: [{ type: 'text', text: '这条通知来自插件「优雅注入」（dsh-plugin-graceful-inject），继续' }],
+     content: [{ type: 'text', text:
+       '这条通知来自插件「优雅注入」（dsh-plugin-graceful-inject），因为服务中断，上一轮回复停下了，' +
+       '请继续执行任务。可能有子代理没处理完：先用 list_agents 查看清单，再用 send_message ' +
+       '给对应子代理发消息唤起协作；已经做完的部分不要重做。' }],
      source: { kind: 'graceful-inject', form: 'notice', summary: '…' },
    }))
    ```

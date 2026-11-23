@@ -2,7 +2,8 @@
  * 优雅注入 · 功能一：续跑（resume）。
  *
  * 崩溃、被强杀，或**正常重启**（Ctrl-C / SIGTERM，宿主先 dispose 整棵树再退出）之后，
- * 那一轮没跑完的会话在恢复时自动接着跑：宿主投递一条带来源标记的「继续」。
+ * 那一轮没跑完的会话在恢复时自动接着跑：宿主投递一条带来源标记的「服务中断，继续执行」。
+ * 正文会点名重启后**子代理可能已经没了**，并给出重新唤起的方式（`list_agents` + `send_message`）。
  *
  * 两个触发面：
  *
@@ -32,9 +33,9 @@ import { SOURCE_KIND } from './source.js';
 import { NOTICE_PREFIX } from './supervise.js';
 
 /** 自动投递的正文（模型看得到的那半句）。模型两种都懂，这里跟 UI 默认语言走中文。 */
-const TEXT = '继续';
+const TEXT = '因为服务中断，上一轮回复停下了，请继续执行任务。可能有子代理没处理完：先用 list_agents 查看清单，再用 send_message 给对应子代理发消息唤起协作；已经做完的部分不要重做。';
 /**
- * 注入正文：和监工共用同一句来源说明，再接「继续」。
+ * 注入正文：和监工共用同一句来源说明，再接 {@link TEXT} 那段状态说明。
  *
  * `source` 只影响 Chat 的渲染；模型只看到正文。不写来源说明，模型会把插件注入当成
  * 用户手打的要求——和监工的理由一样。
@@ -197,7 +198,7 @@ function createMarkerStore(ctx, directory = markerDirectory()) {
   };
 }
 
-/** 组装那条「继续」消息。导出一份便于测试直接断言。 */
+/** 组装那条「服务中断，继续执行」消息。导出一份便于测试直接断言。 */
 function continueMessage(text = BODY) {
   return createUserMessage({
     content: [{ type: 'text', text }],
