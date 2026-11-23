@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Delete session",
+    "description": "Adds a Delete session action below Unarchive in the context menu of archived sessions. After confirmation it removes the local history of that session: the log directory, its projection cache, scheduled tasks aimed at it, and the three id entries in the workspace registry."
+  }
+}
