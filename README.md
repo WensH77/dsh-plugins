@@ -13,6 +13,7 @@
 | **context-xray** | [`context-xray/`](context-xray/README.md) | 上下文 X 光：注册 `context_xray` 工具，把会话上下文拆成块（系统提示词 / 各类注入 / 用户消息 / 工具结果 / 自己写进上下文的工具入参与回复正文），用各块关键词在 reasoning 里被提及的次数做归因代理——输出三口径来源占比（提及 / 体积 / 累计）、词汇重叠榜、时间分布、关键词归因力表，外加两张排查清单（未闭合的用户输入、回复里无出处的标识符）；另有离线入口 `tools/xray.mjs` 可直接读任意历史会话，`--json` 喂给别的程序 |
 | **dsh-version-check** | [`dsh-version-check/`](dsh-version-check/README.md) | dsh 版本状态灯：侧边栏品牌名下方显示已装 dsh 版本与更新状态（启动 + 每小时检测 `deepseek-harness` 最新发布），点击跑本地插件契约扫描 + 直连 LLM 逐版本分析——判断新版本会不会影响本机已装插件的运行期兼容性，给出可复制的升级命令、版本变更明细与扫描证据。**原名 plugin-market**：0.16.0 移除原「插件市场」的设置页 tab 与安装/更新/卸载功能，0.17.0 更名为 dsh-version-check |
 | **graceful-inject** | [`graceful-inject/`](graceful-inject/README.md) | 优雅注入：一个插件、两个可插拔的注入功能，各自有开关——**续跑**（`resume`，崩溃/被强杀/关闭超时后本轮被补记为 `interrupted` 的会话自动投递「这条通知来自插件…，继续」；宿主启动时扫描上次运行中的会话并后台接管，不需要先点开）与**监工**（`supervise`，会话标题栏的秒表按钮，点击先 `agent.cancel` 打断当前步骤、再 `agent.steer` 注入「汇报当前任务进度」，随后等汇报轮结束再 `agent.followup` 排一条「接着做完被打断的任务」把它接回去（只在打断时确实有工具在跑才排）——只打断不续跑，一次催进度就变成一次终止任务）。开关写在 profile 的 `cordis.patch.yml`；关掉 `supervise` 时宿主不注册端点、浏览器端不画按钮。**原 auto-resume**：0.7.0 改名并扩为两功能，0.8.0 支持启动时自动接管 |
+| **what-doing** | [`what-doing/`](what-doing/README.md) | 协作登记：所有会话共用一张「正在做什么」登记表，列表长期维护、只有 DSH 重启才清空——`edit-what-doing` 登记/更新/完成/移除自己的任务与正在修改的文件，`read-what-doing` 默认查看其他会话（含子代理、跨工作区）全部登记（可只看进行中）；约定常驻注入每个 agent，并从任务消息自动登记、从 edit/write/apply_patch 工具调用自动补文件列表（可手动接管）；本轮没调用过两个 what-doing 工具前拦截 edit/write/apply_patch 等文件修改；回合结束保留登记、会话销毁只标 done 不删除 |
 
 | **session-delete** | [`session-delete/`](session-delete/README.md) | 删除会话：已归档会话的右键菜单在「取消归档」下面多一项「删除会话」，确认后把该会话的**本机历史**真正删掉——指向它的定时任务、workspace 账本三处 id（归档/置顶/会话列表）、投影缓存、会话日志目录整目录；门禁是本部署来源 + 已归档 + 本进程无活跃 Session/Agent，删除不可逆 |
 
@@ -36,7 +37,7 @@
 仓库是**公开**的，git 安装走 HTTPS，无需任何凭据或 SSH key。
 
 **bundle 包**（自带 `cordis.patch.yml`，安装时把自己插入 profile 组合树，不需要手写补丁）：
-`todo-tab` / `context-xray` / `dsh-version-check` / `graceful-inject`
+`todo-tab` / `context-xray` / `dsh-version-check` / `graceful-inject` / `what-doing`
 
 ```bash
 dsh plugin --profile web add 'git+https://github.com/WensH77/dsh-plugins.git#path:todo-tab'
@@ -44,6 +45,7 @@ dsh plugin --profile web add 'git+https://github.com/WensH77/dsh-plugins.git#pat
 dsh plugin --profile web add 'git+https://github.com/WensH77/dsh-plugins.git#path:dsh-version-check'
 dsh plugin --profile web add 'git+https://github.com/WensH77/dsh-plugins.git#path:graceful-inject'
 dsh plugin --profile web add 'git+https://github.com/WensH77/dsh-plugins.git#path:session-delete'
+dsh plugin --profile web add 'git+https://github.com/WensH77/dsh-plugins.git#path:what-doing'
 ```
 
 想改代码、或要锁版本，就 clone 后按本地路径装（`dsh-version-check` 自己的 README 用的是这种写法）：
@@ -93,6 +95,7 @@ node --test context-xray/test/smoke.mjs              # context-xray（22 项：�
 node dsh-version-check/test/smoke.mjs                # dsh-version-check 契约快照 + client 渲染（189 项）
 node graceful-inject/test/smoke.mjs                  # 宿主端（184 项：续跑判定/监工打断+汇报+续跑（含是否有半路工具）/来源前缀/信任判定/10 秒节流/装配面）
 node graceful-inject/test/client-smoke.mjs           # 浏览器端（43 项：槽位/开关探测/真实渲染/POST/节流文案）
+node --test what-doing/test/smoke.mjs                # what-doing（16 项：注册表/长期保留/自动保底/新回合替换/强制调用/跨会话可见/注入/自动收尾）
 node session-delete/test/smoke.mjs                   # 宿主端（58 项：门禁/删除覆盖面/先磁盘后账本/幂等重试/老布局）
 node session-delete/test/client-smoke.mjs            # 浏览器端（76 项：注册面/菜单落位/确认框渲染/成功与失败链路/错误码/Esc）
 node --check dsh-version-check/lib/index.js dsh-version-check/lib/client.js
@@ -159,6 +162,12 @@ dsh-plugins/
 │   ├── lib/patch.js          #   profile 补丁/依赖检查
 │   ├── lib/routes.js lib/util.js
 │   ├── lib/client.js         #   浏览器端：侧边栏版本状态灯 + 判定弹窗
+│   ├── cordis.patch.yml      #   bundle 补丁层（自插入 profile 组合树）
+│   └── package.json
+├── what-doing/               # 协作登记：跨会话「正在做什么」登记表（bundle 包）
+│   ├── lib/index.js          #   Node 端：两个工具、提示词注入、生命周期自动收尾
+│   ├── lib/registry.js       #   进程内共享登记表（增删改查，不做过期清理）
+│   ├── lib/convention.js     #   常驻注入正文与 section 名
 │   ├── cordis.patch.yml      #   bundle 补丁层（自插入 profile 组合树）
 │   └── package.json
 ├── deprecated/               # 已弃用存档（README 顶部均带弃用横幅）

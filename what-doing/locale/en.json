@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "What doing",
+    "description": "One shared registry of what every session is doing: edit-what-doing records, updates, completes, or removes your task and files, while read-what-doing shows other sessions' entries so agents can avoid conflicts or work in parallel; the convention is injected into every agent and entries finish automatically when a turn ends or a session is disposed."
+  }
+}
