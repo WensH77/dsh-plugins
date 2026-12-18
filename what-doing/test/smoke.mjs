@@ -576,8 +576,8 @@ test('工具注册面与提示词注入：已有 agent 补挂、新 agent 挂一
   const read = harness.tools.get('read-what-doing');
   assert.ok(edit, '注册 edit-what-doing');
   assert.ok(read, '注册 read-what-doing');
-  assert.match(edit.description, /read-what-doing/);
-  assert.match(read.description, /edit-what-doing|其他会话/);
+  assert.match(edit.description, /files/);
+  assert.match(read.description, /其他会话/);
   assert.deepEqual(edit.parameters.properties.status.enum, ['doing', 'done']);
   assert.equal(edit.parameters.properties.files.type, 'array');
   assert.equal(edit.parameters.properties.files.items.type, 'string');
@@ -593,7 +593,7 @@ test('工具注册面与提示词注入：已有 agent 补挂、新 agent 挂一
   assert.match(injected.text, /read-what-doing/);
   assert.match(injected.text, /status: "done"/);
   assert.match(injected.text, /remove: true/);
-  assert.match(injected.text, /避让.*并行/);
+  assert.ok(injected.text.length < 200, '注入正文保持简短');
 
   const fresh = makeAgent('fresh');
   harness.emit('agent/created', { agent: fresh });

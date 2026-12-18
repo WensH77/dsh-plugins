@@ -195,16 +195,9 @@ function formatReadResult(entries, { includeDone, includeSelf, doneCount = 0 }) 
   ].join('\n');
 }
 
-const EDIT_DESCRIPTION = `登记或更新「本会话正在做什么、正在修改哪些文件」，供其他会话通过 read-what-doing 查看并决定避让或并行。
+const EDIT_DESCRIPTION = '登记或更新本会话正在做什么、正在修改哪些文件；文件范围变化时更新 files，完成时传 status: "done" 或 remove: true。';
 
-- 开始实质性工作后、第一次改文件前：调用本工具，传 task 说明正在做的事，files 列出准备修改或正在修改的文件路径。插件虽然会从任务消息和文件工具调用自动保底登记，但自动信息较粗，请主动写准。
-- 文件范围变化时再次调用更新 files；省略 files 保持原列表，传空数组清空。省略 task 保持原任务说明。
-- 完成时传 status: "done" 标记完成；不想保留记录时传 remove: true 直接移除。
-- 每个会话只有一条自己的登记，会话 id 由宿主自动确定，不能替其他会话修改。`;
-
-const READ_DESCRIPTION = `查看其他会话当前在做什么、正在修改哪些文件（跨工作区，包含子代理会话）。
-
-第一次修改或写入文件前调用本工具（不要只在会话最开始看一眼），判断是否与别的会话范围重叠，再自行选择避让或并行。默认显示其他会话的全部登记（含已完成，长期保留到 DSH 重启）；传 includeDone=false 只看进行中，传 includeSelf 把自己也算进去。`;
+const READ_DESCRIPTION = '查看其他会话当前正在做什么、正在修改哪些文件（跨工作区，含子代理）。';
 
 function apply(ctx, config) {
   const options = optionsOf(config);

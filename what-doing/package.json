@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-what-doing",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "协作登记：跨会话共享「正在做什么 / 正在改哪些文件」，提供 edit-what-doing 与 read-what-doing 两个工具并常驻注入约定，供各会话避让或并行",
   "type": "module",
   "main": "lib/index.js",

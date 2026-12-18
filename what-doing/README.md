@@ -1,6 +1,6 @@
 # dsh-plugin-what-doing
 
-跨会话共享的「正在做什么」登记表：给每个 agent 注入协作约定，并提供两个工具——
+跨会话共享的「正在做什么」登记表：给每个 agent 注入一句简短说明，并提供两个工具——
 `edit-what-doing` 登记 / 更新 / 完成 / 移除本会话正在做的事和正在修改的文件，
 `read-what-doing` 查看其他会话的登记，用来决定避让还是并行。
 
@@ -11,9 +11,10 @@
 - **共享表在宿主进程内存里**：插件在宿主上下文里创建一份登记表，两个工具与生命周期监听
   共用它。工具的调用者由宿主自动识别为当前会话 `agent.id`（即会话 id），一个会话只有
   一条自己的登记。
-- **提示词常驻注入**：插件在 `agent/created` 时把约定 context 挂到**该 agent 自己的 scope**
-  （`agent.ctx.systemPrompt.context`），插件加载前已存在的 agent 会补挂；`agent/disposed`
-  与插件卸载时释放。约定说明两个工具的使用时机与完成收尾要求。
+- **提示词常驻注入**：插件在 `agent/created` 时把一句最短的说明 context 挂到**该 agent 自己的
+  scope**（`agent.ctx.systemPrompt.context`），插件加载前已存在的 agent 会补挂；`agent/disposed`
+  与插件卸载时释放。说明只讲两个工具的用途；调用时机靠工具描述与强制拦截兜底（agent 忘了
+  就先失败一次文件修改，按报错补齐调用后重试）。
 - **自动保底登记**：只靠提示词约束 agent 不可靠，插件因此额外监听会话事件——
   - 收到人工任务消息（`source.kind = user`）或子代理委派消息（`agent-message`）时，
     自动建一条 `doing` 登记，`task` 取消息第一行（最多 200 字符），来源标为 `自动`；

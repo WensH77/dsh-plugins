@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "协作登记（what-doing）",
-    "description": "所有会话共用一张「正在做什么」登记表：edit-what-doing 登记 / 更新 / 完成自己的任务与正在修改的文件，read-what-doing 查看其他会话的登记以选择避让或并行；约定常驻注入每个 agent，回合结束或会话销毁时自动收尾。"
+    "description": "所有会话共用一张「正在做什么」登记表：edit-what-doing 登记 / 更新 / 完成自己的任务与正在修改的文件，read-what-doing 查看其他会话的登记以选择避让或并行；每个 agent 注入一句简短说明，文件修改前未调用两个工具会被拦截。"
   }
 }

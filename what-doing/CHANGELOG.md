@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.0
+
+- 精简常驻注入的提示词：只保留一句说明（改文件前用 `read-what-doing` 看其他会话、用
+  `edit-what-doing` 登记 task 与 files，完成后标 done / remove），去掉避让并行策略、
+  自动保底、长期保留等长篇说明；工具描述同步压缩，详细约束由工具参数与强制拦截报错承载。
+
 ## 0.6.0
 
 - 去掉 `doneRetentionMinutes` 配置与所有过期清理逻辑：登记表纯内存保存，条目一直保留到
