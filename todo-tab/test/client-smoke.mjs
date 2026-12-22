@@ -73,7 +73,14 @@ const ctx = {
   },
   sidebarRight: {
     openTab: (kind) => { captured.opened.push(kind); },
-    openResource: (address) => { captured.resources.push(address); }
+    openResource: (address) => { captured.resources.push(address); },
+    expanded: false,
+    activeTab: undefined,
+    toggles: 0,
+    isExpanded() { return this.expanded; },
+    active() { return this.activeTab; },
+    toggleExpanded() { this.toggles += 1; this.expanded = !this.expanded; },
+    openTabs: { subscribe: () => () => {} }
   },
   sidebarRightTabs: { register: (definition) => { captured.definition = definition; } },
   slots: {
@@ -93,7 +100,7 @@ assert(typeof captured.definition.guide[0].icon === 'function', '胶囊带图标
 
 assertEq(captured.slots.length, 2, '挂两个槽位（页签本体 + 标题栏入口）');
 const bodySlot = captured.slots.find((entry) => entry.spec.name === 'sidebar.right.pane.tab');
-const headSlot = captured.slots.find((entry) => entry.spec.name === 'conversation.session.header.actions');
+const headSlot = captured.slots.find((entry) => entry.spec.name === 'conversation.session.header.utilities');
 assert(bodySlot !== undefined, '挂了右侧栏页签槽位');
 assertEq(bodySlot.spec.key, captured.definition.id, '槽位 key 与类型 id 对齐');
 assertEq(bodySlot.spec.locale, captured.ns, '槽位 locale 与注册命名空间对齐');
@@ -183,13 +190,46 @@ sandbox.fetch = async () => ({ json: async () => ({ ok: false, code: 'no-session
 assertEq(await headProps.openTodo(), '[error][staleSession]', 'no-session 走本地化文案');
 assert(captured.dicts.zh.staleSession !== undefined && captured.dicts.en.staleSession !== undefined, '中英文都给了 no-session 的说明');
 
+// ── 再次点击：取消选中并收起右侧栏 ──────────────────────────────────────────
+ctx.sidebarRight.expanded = true;
+ctx.sidebarRight.activeTab = { kind: 'todo', title: 'Todo', contentId: 'todo://x' };
+ctx.sidebarRight.toggles = 0;
+captured.opened.length = 0;
+captured.resources.length = 0;
+assertEq(await headProps.openTodo(), '', '选中时点击返回空串');
+assertEq(ctx.sidebarRight.toggles, 1, '选中时点击收起右侧栏');
+assertEq(ctx.sidebarRight.expanded, false, '收起后不再是展开态');
+assertEq(captured.opened, [], '收起时不打开插件页签');
+assertEq(captured.resources, [], '收起时不打开资源');
+
+ctx.sidebarRight.expanded = true;
+ctx.sidebarRight.activeTab = { kind: 'text', title: 'TODO.md', contentId: 'dsh-resource://file/session/sess-1//Users/me/TODO.md' };
+ctx.sidebarRight.toggles = 0;
+assertEq(await headProps.openTodo(), '', '原生 TODO.md 预览也识别为 Todo');
+assertEq(ctx.sidebarRight.toggles, 1, '原生预览选中时点击收起');
+
+// 侧栏展开但激活的是别的页签：点击应打开 Todo 而不是收起。
+ctx.sidebarRight.expanded = true;
+ctx.sidebarRight.activeTab = { kind: 'guide', title: 'Guide', contentId: 'guide://x' };
+ctx.sidebarRight.toggles = 0;
+captured.resources.length = 0;
+sandbox.fetch = async () => ({ json: async () => ({ ok: true, exists: true, path: '/Users/me/.dsh/memory/demo/TODO.md' }) });
+assertEq(await headProps.openTodo(), '', '其他页签激活时点击打开 Todo');
+assertEq(ctx.sidebarRight.toggles, 0, '其他页签激活时点击不收起');
+assertEq(captured.resources.length, 1, '其他页签激活时点击打开原生预览');
+ctx.sidebarRight.expanded = false;
+ctx.sidebarRight.activeTab = undefined;
+
 // openTab 抛错（例如没有挂载座位）时也必须带回原因，否则「点了没反应」没法排查。
 const failing = {
   effect: (fn) => fn(),
   locale: { register: () => {}, bind: () => (key) => key },
   sidebarRight: {
     openResource: () => {},
-    openTab: () => { throw new Error('no session surface is mounted'); }
+    openTab: () => { throw new Error('no session surface is mounted'); },
+    isExpanded: () => false,
+    active: () => undefined,
+    toggleExpanded: () => {}
   },
   sidebarRightTabs: { register: () => {} },
   slots: { inject: (name, fn) => fn(), register: () => {} }
@@ -197,8 +237,39 @@ const failing = {
 const failingSlots = [];
 failing.slots.register = (spec, component) => { failingSlots.push({ spec, component }); };
 loaded.apply(failing);
-const failingOpen = failingSlots.find((entry) => entry.spec.name === 'conversation.session.header.actions').spec.inject().openTodo;
+sandbox.fetch = async () => ({ json: async () => ({ ok: false, code: 'internal', message: 'boom' }) });
+const failingOpen = failingSlots.find((entry) => entry.spec.name === 'conversation.session.header.utilities').spec.inject().openTodo;
 assert(/no session surface is mounted/.test(await failingOpen()), '打开失败时返回可读原因');
+
+// ── 热更新：页面里已有上一次注入的样式标签 ──────────────────────────────────
+{
+  const existingTag = { dataset: {}, textContent: 'old css' };
+  let appended = 0;
+  const hotSandbox = {
+    window: {},
+    document: {
+      querySelector: () => existingTag,
+      createElement: () => ({ dataset: {}, textContent: '' }),
+      head: { appendChild: () => { appended += 1; } }
+    },
+    console,
+    encodeURIComponent,
+    fetch: async () => ({}),
+    react: {
+      createElement: () => ({}),
+      useState: (value) => [value, () => {}],
+      useEffect: () => {},
+      useCallback: (fn) => fn,
+      useMemo: (fn) => fn()
+    }
+  };
+  hotSandbox.window.__ModuleLoader__ = { load: ({ factory }) => factory((id) => hotSandbox[id]) };
+  vm.createContext(hotSandbox);
+  vm.runInContext(code, hotSandbox);
+  assert(existingTag.textContent.includes('.tt-headBtn{display:inline-flex'), '已存在的样式标签会原地更新为新样式');
+  assert(existingTag.textContent.includes('.tt-headWrap{order:2'), '热更新后拿到最新的气泡样式');
+  assertEq(appended, 0, '样式标签已存在时不重复追加');
+}
 
 console.log(failures === 0 ? '\nclient-smoke: all passed' : '\nclient-smoke: ' + failures + ' failure(s)');
 process.exit(failures === 0 ? 0 : 1);

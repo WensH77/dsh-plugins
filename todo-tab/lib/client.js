@@ -31,10 +31,14 @@ window.__ModuleLoader__.load({
 			".tt-state{padding:14px 12px;color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:20px}",
 			".tt-state[data-error=true]{color:var(--dsw-alias-state-error-primary)}",
 			".tt-state code{font-family:var(--dsw-font-mono);font-size:11px;word-break:break-all}",
-			".tt-headBtn{display:inline-flex;align-items:center;gap:5px;height:28px;padding:0 10px;border:1px solid var(--dsw-alias-border-l1);border-radius:999px;background:var(--dsw-specific-selector);color:var(--dsw-alias-label-secondary);font:inherit;font-size:13px;font-weight:500;line-height:20px;cursor:pointer}",
-			".tt-headBtn:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}",
+			".tt-headBtn{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:0;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer}",
+			".tt-headBtn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}",
+			".tt-headBtn[aria-expanded=true]{background:var(--dsw-alias-interactive-bg-hover)}",
+			".tt-headBtn[aria-expanded=true]:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-active)}",
+			".tt-headBtn:disabled{opacity:.4;cursor:not-allowed}",
+			".tt-headBtn svg{width:16px;height:16px}",
 			".tt-headBtn:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:1px}",
-			".tt-headWrap{display:inline-flex;align-items:center;gap:6px;min-width:0}",
+			".tt-headWrap{order:2;display:inline-flex;align-items:center;gap:6px;min-width:0}",
 			".tt-headError{color:var(--dsw-alias-state-error-primary);font-size:12px;line-height:18px;max-width:22em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
 			".tt-modes{display:inline-flex;border:1px solid var(--dsw-alias-border-l1);border-radius:999px;overflow:hidden;flex:none}",
 			".tt-mode{border:none;background:0 0;color:var(--dsw-alias-label-caption);font:inherit;font-size:11px;line-height:18px;padding:2px 9px;cursor:pointer}",
@@ -63,11 +67,14 @@ window.__ModuleLoader__.load({
 			".tt-md a{color:var(--dsw-alias-state-business-primary)}"
 		];
 		const tagId = "dsh-plugin-todo-tab/todo-tab.css";
-		if (typeof document !== "undefined" && document.querySelector("style[data-plugin-css=" + JSON.stringify(tagId) + "]") === null) {
-			const tag = document.createElement("style");
+		if (typeof document !== "undefined") {
+			// 热更新时模块会重新执行，但页面里上一次注入的 style 标签还在；已存在就
+			// 原地更新内容（否则旧 CSS 会一直生效，改了圆角/间距也看不到变化）。
+			const existing = document.querySelector("style[data-plugin-css=" + JSON.stringify(tagId) + "]");
+			const tag = existing || document.createElement("style");
 			tag.dataset.pluginCss = tagId;
 			tag.textContent = css.join("");
-			document.head.appendChild(tag);
+			if (existing === null) document.head.appendChild(tag);
 		}
 
 		// ── 文案 ──────────────────────────────────────────────────────────────
@@ -85,6 +92,7 @@ window.__ModuleLoader__.load({
 			"mode.rendered": "渲染",
 			"mode.raw": "原文",
 			"header.hint": "在右侧栏打开工作区 TODO.md",
+			"header.closeHint": "关闭 Todo 侧栏",
 			"loading": "读取中…",
 			"empty": "这个工作区还没有 TODO.md。",
 			"noSession": "没有选中会话，无法确定工作区。",
@@ -100,6 +108,7 @@ window.__ModuleLoader__.load({
 			"mode.rendered": "Rendered",
 			"mode.raw": "Raw",
 			"header.hint": "Open the workspace TODO.md in the right sidebar",
+			"header.closeHint": "Close the Todo sidebar",
 			"loading": "Loading…",
 			"empty": "This workspace has no TODO.md yet.",
 			"noSession": "No session selected, so the workspace is unknown.",
@@ -135,8 +144,8 @@ window.__ModuleLoader__.load({
 		/** 引导页胶囊图标：清单三行。 */
 		function TodoGlyph({ size = 16, className }) {
 			return h("svg", { width: size, height: size, viewBox: "0 0 16 16", fill: "none", className, "aria-hidden": "true" },
-				h("path", { d: "M6 4h8M6 8h8M6 12h8", stroke: "currentColor", strokeWidth: "1.4", strokeLinecap: "round" }),
-				h("path", { d: "M2.4 4l.9.9 1.6-1.8M2.4 8l.9.9 1.6-1.8M2.4 12l.9.9 1.6-1.8", stroke: "currentColor", strokeWidth: "1.4", strokeLinecap: "round", strokeLinejoin: "round" })
+				h("path", { d: "M6 4h8M6 8h8M6 12h8", stroke: "currentColor", strokeWidth: "1", strokeLinecap: "round" }),
+				h("path", { d: "M2.4 4l.9.9 1.6-1.8M2.4 8l.9.9 1.6-1.8M2.4 12l.9.9 1.6-1.8", stroke: "currentColor", strokeWidth: "1", strokeLinecap: "round", strokeLinejoin: "round" })
 			);
 		}
 
@@ -393,16 +402,28 @@ window.__ModuleLoader__.load({
 		 * （那边由产品按扩展名选 Markdown 实现渲染，能力比本插件自带的子集全），
 		 * 文件不存在或端点异常时退回插件自己的 Todo 页签（它会把应放路径说清楚）。
 		 * 打开失败时把原因显示在按钮旁边（只写 console 的话点了没反应，没法排查）。
+		 * 放在右侧工具区，并用 flex order 排到内置「更多」之后，紧挨着右侧栏开关的左侧；
+		 * 尺寸、圆角、悬停填充沿用会话面板按钮（Dsh 原生 sm ghost Button）。
+		 * 选中态（右侧栏展开且当前页签就是 Todo）与右侧栏一致：浅灰气泡底；再点一次
+		 * 收起右侧栏并取消选中。
 		 */
-		function TodoHeaderAction({ openTodo, t }) {
+		function TodoHeaderAction({ openTodo, t, isTodoSelected, subscribeTodoSelected }) {
 			const [failure, setFailure] = useState("");
 			const [pending, setPending] = useState(false);
+			const [selected, setSelected] = useState(isTodoSelected());
+			useEffect(() => {
+				const sync = () => setSelected(isTodoSelected());
+				sync();
+				return subscribeTodoSelected(sync);
+			}, [isTodoSelected, subscribeTodoSelected]);
+			const label = selected ? t("header.closeHint") : t("header.hint");
 			return h("span", { className: "tt-headWrap" },
 				h("button", {
 					type: "button",
 					className: "tt-headBtn",
-					title: t("header.hint"),
-					"aria-label": t("header.hint"),
+					title: label,
+					"aria-label": label,
+					"aria-expanded": selected,
 					"data-todo-tab-open": true,
 					disabled: pending,
 					onClick: () => {
@@ -415,7 +436,7 @@ window.__ModuleLoader__.load({
 							setPending(false);
 						});
 					}
-				}, h(TodoGlyph, { size: 14 }), h("span", null, t("title"))),
+				}, h(TodoGlyph, { size: 16 })),
 				failure === "" ? null : h("span", { className: "tt-headError", "data-todo-tab-error": true }, failure)
 			);
 		}
@@ -446,6 +467,42 @@ window.__ModuleLoader__.load({
 					return t("error") + message;
 				}
 			};
+			// 页签是否是本插件的 Todo：原生预览时是 kind="text" 的 TODO.md，插件页签时是 KIND。
+			const isTodoTab = (tab) => {
+				if (tab === null || tab === undefined) return false;
+				if (tab.kind === KIND) return true;
+				return tab.kind === "text" && (tab.title === "TODO.md" || /\/TODO\.md$/i.test(String(tab.contentId ?? "")));
+			};
+			// 右侧栏当前展开且激活页签是 Todo 才算选中；收起但留着页签不算。
+			const todoSelected = () => {
+				const sidebar = ctx.sidebarRight;
+				if (typeof sidebar.isExpanded !== "function" || sidebar.isExpanded() !== true) return false;
+				if (typeof sidebar.active !== "function") return false;
+				return isTodoTab(sidebar.active());
+			};
+			// 展开/收起会改 [data-sidebar-right-open]，切换页签会改 aria-selected；
+			// 页签增删由 openTabs 通知。两路都只触发一次布尔比对，不额外重绘。
+			const subscribeTodoSelected = (listener) => {
+				const cleanups = [];
+				if (typeof ctx.sidebarRight.openTabs?.subscribe === "function") cleanups.push(ctx.sidebarRight.openTabs.subscribe(listener));
+				if (typeof document !== "undefined" && typeof MutationObserver !== "undefined") {
+					const observer = new MutationObserver(listener);
+					observer.observe(document.documentElement, {
+						subtree: true,
+						attributes: true,
+						attributeFilter: ["aria-selected", "data-sidebar-right-open"]
+					});
+					cleanups.push(() => observer.disconnect());
+				}
+				return () => { for (const cleanup of cleanups) cleanup(); };
+			};
+			const toggleTodo = async (sessionId) => {
+				if (todoSelected()) {
+					ctx.sidebarRight.toggleExpanded();
+					return "";
+				}
+				return openTodo(sessionId);
+			};
 			ctx.effect(() => ctx.locale.register(NS, { zh, en }), "todo-tab: dictionaries");
 			ctx.effect(() => ctx.sidebarRightTabs.register(todoDefinition(t)), "todo-tab: page type");
 			ctx.effect(() => ctx.slots.inject("sidebar.right.pane.tab", () => ctx.slots.register({
@@ -453,13 +510,17 @@ window.__ModuleLoader__.load({
 				key: ID,
 				locale: NS
 			}, TodoBody)), "todo-tab: tab body");
-			ctx.effect(() => ctx.slots.inject("conversation.session.header.actions", () => ctx.slots.register({
-				name: "conversation.session.header.actions",
+			ctx.effect(() => ctx.slots.inject("conversation.session.header.utilities", () => ctx.slots.register({
+				name: "conversation.session.header.utilities",
 				id: ID,
 				order: 40,
 				locale: NS,
-				inject: (sessionId) => ({ openTodo: () => openTodo(sessionId) })
-			}, TodoHeaderAction)), "todo-tab: header action");
+				inject: (sessionId) => ({
+					openTodo: () => toggleTodo(sessionId),
+					isTodoSelected: todoSelected,
+					subscribeTodoSelected
+				})
+			}, TodoHeaderAction)), "todo-tab: header utility");
 		}
 
 		exports.apply = apply;
