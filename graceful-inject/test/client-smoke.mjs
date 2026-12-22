@@ -172,7 +172,7 @@ loaded.apply(ctx);
 
 assertEq(captured.slots.length, 1, '只挂一个标题栏槽位');
 const slot = captured.slots[0];
-assertEq(slot.spec.name, 'conversation.session.header.actions', '槽位是会话标题栏 actions');
+assertEq(slot.spec.name, 'conversation.session.header.utilities', '槽位是会话标题栏右侧工具区');
 assertEq(slot.spec.id, 'dsh-plugin-graceful-inject', '槽位 id = 包名');
 assertEq(slot.spec.locale, captured.ns, '槽位 locale 与注册命名空间对齐');
 assertEq(typeof slot.spec.inject, 'function', '通过 inject 拿 sessionId');

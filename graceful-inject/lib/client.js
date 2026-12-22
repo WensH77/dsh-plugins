@@ -1,6 +1,6 @@
 // dsh-plugin-graceful-inject — 浏览器端。
 //
-// 「优雅注入」的功能二「监工」的按钮：会话标题栏 actions 区里一个秒表图标，点一下
+// 「优雅注入」的功能二「监工」的按钮：会话标题栏右侧工具区里一个秒表图标（Todo 入口左侧），点一下
 // 让宿主往当前会话注入「汇报当前任务进度」。
 //
 // 按钮是否出现由宿主开关决定：每次挂载 GET /graceful-inject/state，`supervise: true`
@@ -23,22 +23,27 @@ window.__ModuleLoader__.load({
 
 		// ── styles（注入一次，重复加载不叠加） ────────────────────────────────
 		const css = [
-			".gi-wrap{display:inline-flex}",
-			".gi-action{flex:none;width:28px;height:28px;padding:5px;border:none;border-radius:28px;background:none;color:var(--dsw-alias-label-tertiary);cursor:pointer;display:inline-flex;justify-content:center;align-items:center}",
-			".gi-action:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-secondary)}",
-			".gi-action:disabled{opacity:.5;cursor:default}",
+			".gi-wrap{order:1;display:inline-flex;align-items:center}",
+			".gi-action{flex:none;width:28px;height:28px;padding:0;border:none;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer;display:inline-flex;justify-content:center;align-items:center}",
+			".gi-action>span{display:inline-flex;align-items:center;justify-content:center}",
+			".gi-action:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}",
+			".gi-action:disabled{opacity:.4;cursor:not-allowed}",
+			".gi-action svg{width:16px;height:16px}",
 			".gi-action:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:1px}",
 			// 标题栏会裁掉溢出内容，反馈只能放在按钮自身：注入成功/失败时图标短暂变色。
 			".gi-action[data-state=ok]{color:var(--dsw-alias-state-success-primary)}",
 			".gi-action[data-state=err]{color:var(--dsw-alias-state-error-primary)}"
 		].join("");
 		const tagId = "dsh-plugin-graceful-inject/supervise.css";
-		if (typeof document !== "undefined" && document.querySelector("style[data-plugin-css=" + JSON.stringify(tagId) + "]") === null) {
-			const tag = document.createElement("style");
+		if (typeof document !== "undefined") {
+			// 热更新时模块会重新执行，页面里上一次注入的 style 标签还在；已存在就原地更新
+			// 内容，否则改了按钮样式（位置/圆角）也看不到变化。
+			const existing = document.querySelector("style[data-plugin-css=" + JSON.stringify(tagId) + "]");
+			const tag = existing || document.createElement("style");
 			tag.dataset.plugin = "dsh-plugin-graceful-inject";
 			tag.dataset.pluginCss = tagId;
 			tag.textContent = css;
-			document.head.appendChild(tag);
+			if (existing === null) document.head.appendChild(tag);
 		}
 
 		// ── 文案 ──────────────────────────────────────────────────────────────
@@ -65,7 +70,8 @@ window.__ModuleLoader__.load({
 		};
 
 		// ── glyph：秒表（18px outline，与标题栏其它图标同一套线） ─────────────
-		const ICON_STOPWATCH = '<svg aria-hidden="true" width="18" height="18" viewBox="0 0 18 18" fill="none" xmlns="http://www.w3.org/2000/svg" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="9.5" cy="9.8" r="5.4" stroke-width="1.6"/><path d="M9.5 9.8V6.4M9.5 9.8l2.6 1.6" stroke-width="1.4"/><path d="M7.5 2.6h4" stroke-width="1.5"/></svg>';
+		// 描边 1.125（18 viewBox 缩到 16px 显示 ≈ 1px）与 DSH 原生 regular 图标同粗细。
+		const ICON_STOPWATCH = '<svg aria-hidden="true" width="18" height="18" viewBox="0 0 18 18" fill="none" xmlns="http://www.w3.org/2000/svg" stroke="currentColor" stroke-width="1.125" stroke-linecap="round" stroke-linejoin="round"><circle cx="9.5" cy="9.8" r="5.4" stroke-width="1.125"/><path d="M9.5 9.8V6.4M9.5 9.8l2.6 1.6" stroke-width="1.125"/><path d="M7.5 2.6h4" stroke-width="1.125"/></svg>';
 
 		/**
 		 * 读宿主开关与监工文本。请求失败按「关闭」处理：宁可不画按钮，也不要画一个点了报错的按钮。
@@ -200,10 +206,10 @@ window.__ModuleLoader__.load({
 
 		function apply(ctx) {
 			ctx.effect(() => ctx.locale.register(NS, { zh, en }), "graceful-inject: dictionaries");
-			ctx.effect(() => ctx.slots.inject("conversation.session.header.actions", () => ctx.slots.register({
-				name: "conversation.session.header.actions",
+			ctx.effect(() => ctx.slots.inject("conversation.session.header.utilities", () => ctx.slots.register({
+				name: "conversation.session.header.utilities",
 				id: ID,
-				order: 60,
+				order: 30,
 				locale: NS,
 				inject: (sessionId) => ({ sessionId })
 			}, SuperviseAction)), "graceful-inject: supervise button");

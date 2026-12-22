@@ -144,8 +144,8 @@ Session；seed 不发 `session/event`。所以在事件流上永远抓不到 `in
 
 ### 工作方式
 
-1. 浏览器端在 `conversation.session.header.actions` 挂一个 28px 的秒表图标按钮，`order: 60`
-   （排在标题旁的 actions 区，和 Todo 入口同一排）。
+1. 浏览器端在 `conversation.session.header.utilities` 挂一个 28px 的秒表图标按钮（`order: 30`），
+   靠 flex `order` 排在「更多」之后、Todo 入口左侧；按钮与 Todo 同为 28px / 8px 圆角的工具按钮。
 2. 点击 → `POST /graceful-inject/supervise?session=<id>`。
 3. 宿主取该会话的活跃 Agent。**正在跑就打断，然后「汇报 + 续跑」两条消息**：
 
