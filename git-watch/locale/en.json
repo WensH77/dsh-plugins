@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Branch watch",
+    "description": "Pick a Git branch for a session workspace and check its remote branch for new commits every 30 seconds. Open the panel from the branch icon at the far left of the session header's right-hand utilities; choose detect only, auto pull, or auto pull --rebase. Auto pull runs only while the watched branch is checked out and there are no uncommitted tracked changes; settings are stored in <DSH_HOME>/git-watch/state.json."
+  }
+}

@@ -14,6 +14,7 @@
 | **dsh-version-check** | [`dsh-version-check/`](dsh-version-check/README.md) | dsh 版本状态灯：侧边栏品牌名下方显示已装 dsh 版本与更新状态（启动 + 每小时检测 `deepseek-harness` 最新发布），点击跑本地插件契约扫描 + 直连 LLM 逐版本分析——判断新版本会不会影响本机已装插件的运行期兼容性，给出可复制的升级命令、版本变更明细与扫描证据。**原名 plugin-market**：0.16.0 移除原「插件市场」的设置页 tab 与安装/更新/卸载功能，0.17.0 更名为 dsh-version-check |
 | **graceful-inject** | [`graceful-inject/`](graceful-inject/README.md) | 优雅注入：一个插件、两个可插拔的注入功能，各自有开关——**续跑**（`resume`，崩溃/被强杀/关闭超时后本轮被补记为 `interrupted` 的会话自动投递「这条通知来自插件…，继续」；宿主启动时扫描上次运行中的会话并后台接管，不需要先点开）与**监工**（`supervise`，会话标题栏的秒表按钮，点击先 `agent.cancel` 打断当前步骤、再 `agent.steer` 注入「汇报当前任务进度」，随后等汇报轮结束再 `agent.followup` 排一条「接着做完被打断的任务」把它接回去（只在打断时确实有工具在跑才排）——只打断不续跑，一次催进度就变成一次终止任务）。开关写在 profile 的 `cordis.patch.yml`；关掉 `supervise` 时宿主不注册端点、浏览器端不画按钮。**原 auto-resume**：0.7.0 改名并扩为两功能，0.8.0 支持启动时自动接管 |
 | **what-doing** | [`what-doing/`](what-doing/README.md) | 协作登记：所有会话共用一张「正在做什么」登记表，列表长期维护、只有 DSH 重启才清空——`edit-what-doing` 登记/更新/完成/移除自己的任务与正在修改的文件，`read-what-doing` 默认查看其他会话（含子代理、跨工作区）全部登记（可只看进行中）；每个 agent 只注入一句简短说明，并从任务消息自动登记、从 edit/write/apply_patch 工具调用自动补文件列表（可手动接管）；本轮没调用过两个 what-doing 工具前拦截 edit/write/apply_patch 等文件修改；回合结束保留登记、会话销毁只标 done 不删除 |
+| **git-watch** | [`git-watch/`](git-watch/README.md) | 分支监控：会话标题栏右侧工具区最左侧一个分支/fork 图标按钮，点开浮层为当前工作区指定一个 Git 分支；宿主每 30 秒探测一次远端新提交，可设只探测、自动 `pull` 或自动 `pull --rebase`（只在当前就在被监控分支且无未提交改动时拉取；自动拉取还会先等当前工作区运行中的会话/子代理结束），配置保存在 `<DSH_HOME>/git-watch/state.json`；不新增右侧栏页签 |
 | **ask-cursor** | [`ask-cursor/`](ask-cursor/README.md) | 提问鼠标环：`ask_user_question` 等待回答时，在本机鼠标周围画蓝色脉冲环；只匹配 `ask_user_question` 工具执行，审批、计划审阅与 CUA 首次使用提示不触发，不改系统指针。宿主插件在 `tools/execute` 上按并发计数管理一个 Swift/AppKit helper：透明、鼠标穿透、不抢焦点的置顶面板，回答、取消、出错或卸载后退出，开启减弱动态效果时改静态双环；不回答会持续显示；macOS arm64 预编译 helper，可 `npm run build:helper` 重编译 |
 
 | **session-delete** | [`session-delete/`](session-delete/README.md) | 删除会话：已归档会话的右键菜单在「取消归档」下面多一项「删除会话」，确认后把该会话的**本机历史**真正删掉——指向它的定时任务、workspace 账本三处 id（归档/置顶/会话列表）、投影缓存、会话日志目录整目录；门禁是本部署来源 + 已归档 + 本进程无活跃 Session/Agent，删除不可逆 |
@@ -38,7 +39,7 @@
 仓库是**公开**的，git 安装走 HTTPS，无需任何凭据或 SSH key。
 
 **bundle 包**（自带 `cordis.patch.yml`，安装时把自己插入 profile 组合树，不需要手写补丁）：
-`todo-tab` / `context-xray` / `dsh-version-check` / `graceful-inject` / `what-doing` / `ask-cursor`
+`todo-tab` / `context-xray` / `dsh-version-check` / `graceful-inject` / `what-doing` / `git-watch` / `ask-cursor`
 
 ```bash
 dsh plugin --profile web add 'git+https://github.com/WensH77/dsh-plugins.git#path:todo-tab'
@@ -47,6 +48,7 @@ dsh plugin --profile web add 'git+https://github.com/WensH77/dsh-plugins.git#pat
 dsh plugin --profile web add 'git+https://github.com/WensH77/dsh-plugins.git#path:graceful-inject'
 dsh plugin --profile web add 'git+https://github.com/WensH77/dsh-plugins.git#path:session-delete'
 dsh plugin --profile web add 'git+https://github.com/WensH77/dsh-plugins.git#path:what-doing'
+dsh plugin --profile web add 'git+https://github.com/WensH77/dsh-plugins.git#path:git-watch'
 dsh plugin --profile web add 'git+https://github.com/WensH77/dsh-plugins.git#path:ask-cursor'
 ```
 
