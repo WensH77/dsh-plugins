@@ -1,12 +1,11 @@
 {
   "name": "dsh-plugin-graceful-inject",
-  "version": "0.10.1",
-  "description": "优雅注入：两个可插拔的注入功能，各自有开关——resume（崩溃/被强杀/正常重启后本轮没跑完的会话自动续跑；宿主启动时扫描上次运行中的会话并后台接管，不需要先点开）与 supervise（会话标题栏的秒表按钮，点击打断当前步骤、注入「汇报当前任务进度」，再自动排一条续跑把被打断的任务接回去）",
+  "version": "0.11.0",
+  "description": "优雅注入：两个可插拔的注入功能，各自有开关——resume（崩溃/被强杀/正常重启后本轮没跑完的会话自动续跑；宿主启动时扫描上次运行中的会话并后台接管，不需要先点开）与 progress（每 12 步用 steer 注入进度汇报请求，模型在同一段对话里直接回复进度，不打断当前步骤）",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
     ".": "./lib/index.js",
-    "./client": "./lib/client.js",
     "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
@@ -43,15 +42,9 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
-    },
-    "client": {
-      "platform": "web",
-      "inject": [
-        "@deepseek-ai/dsh-client-locale"
-      ]
     }
   },
   "scripts": {
-    "test": "node test/smoke.mjs && node test/client-smoke.mjs"
+    "test": "node test/smoke.mjs"
   }
 }

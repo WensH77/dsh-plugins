@@ -3,11 +3,10 @@
 // 覆盖：
 //   1) 功能一 resume：最后一条 turn/end 的读取、恢复时的判定、运行中跳过、去重、超时放弃；
 //      运行标记（turn/start、turn/end）与启动扫描（读磁盘日志确认未收尾 → 后台接管）；
-//   2) 功能二 supervise：开关关闭、方法不对、会话 id 畸形、没有活跃 Agent、不可信页面、
-//      正常注入与落盘；
+//   2) 功能二 progress：每 N 个 step/end 用 steer 注入一次进度汇报请求，不 cancel、不 followup；
+//      计数清零、跨会话隔离、子代理跳过、异常只记 warn；
 //   3) 两个消息构造器的正文与来源标记；
-//   4) 配置 schema 的默认值，以及 apply 的装配面（哪些端点/监听被注册）；
-//   5) 信任判定：优先用宿主 connection.isTrusted，没有该服务时回落 loopback。
+//   4) 配置 schema 的默认值，以及 apply 的装配面（注册哪些监听，不再有按钮端点）。
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -29,8 +28,16 @@ import {
   scanLeftoverMarkers,
   TEXT as RESUME_TEXT
 } from '../lib/resume.js';
-import { AFTER_REPORT_TEXT, afterReportMessage, createStateHandler, createSuperviseHandler, hasPendingToolCall, isLoopbackRequest, NOTICE_PREFIX, superviseMessage, SUPERVISE_TEXT, trustedRequest } from '../lib/supervise.js';
-import { SOURCE_KIND } from '../lib/source.js';
+import {
+  createProgressController,
+  DEFAULT_PROGRESS_EVERY,
+  mountProgress,
+  normalizeProgressEvery,
+  normalizeProgressText,
+  PROGRESS_TEXT,
+  progressMessage
+} from '../lib/progress.js';
+import { NOTICE_PREFIX, SOURCE_KIND } from '../lib/source.js';
 
 // 运行标记会写到 <DSH_HOME>/graceful-inject/running：整个 smoke 用临时目录隔离真实 ~/.dsh。
 const markerHome = mkdtempSync(join(tmpdir(), 'graceful-inject-smoke-'));
@@ -143,12 +150,16 @@ function makeAgent({ events = [], header = {}, status = 'idle', seen } = {}) {
 // ── 0. 配置 schema 默认值 ───────────────────────────────────────────────────
 {
   const value = Config({});
-  check('config 默认两个功能都开', value.resume === true && value.supervise === true, JSON.stringify(value));
-  check('config 默认监工文本是那句', value.superviseText === SUPERVISE_TEXT, JSON.stringify(value.superviseText));
-  const off = Config({ resume: false, supervise: false });
-  check('config 可以各自关掉', off.resume === false && off.supervise === false, JSON.stringify(off));
-  const custom = Config({ superviseText: '自定义监工' });
-  check('config 接受运行时自定义监工文本', custom.superviseText === '自定义监工', JSON.stringify(custom.superviseText));
+  check('config 默认两个功能都开', value.resume === true && value.progress === true, JSON.stringify(value));
+  check('config 默认每 12 步汇报', value.progressEvery === 12 && DEFAULT_PROGRESS_EVERY === 12, JSON.stringify(value.progressEvery));
+  check('config 默认进度文本是那句', value.progressText === PROGRESS_TEXT, JSON.stringify(value.progressText));
+  const off = Config({ resume: false, progress: false });
+  check('config 可以各自关掉', off.resume === false && off.progress === false, JSON.stringify(off));
+  const custom = Config({ progressText: '自定义进度', progressEvery: 5 });
+  check('config 接受运行时自定义进度文本', custom.progressText === '自定义进度', JSON.stringify(custom.progressText));
+  check('config 接受运行时自定义步数', custom.progressEvery === 5, JSON.stringify(custom.progressEvery));
+  check('非法步数回落 12', normalizeProgressEvery(0) === 12 && normalizeProgressEvery(-3) === 12 && normalizeProgressEvery(1.5) === 12 && normalizeProgressEvery('12') === 12);
+  check('空文本回落默认', normalizeProgressText('') === PROGRESS_TEXT && normalizeProgressText('   ') === PROGRESS_TEXT && normalizeProgressText(undefined) === PROGRESS_TEXT);
 }
 
 // ── 1. resume · lastTurnEndReason ───────────────────────────────────────────
@@ -165,7 +176,7 @@ function makeAgent({ events = [], header = {}, status = 'idle', seen } = {}) {
 // ── 2. 两个功能的文本与来源标记 ─────────────────────────────────────────────
 {
   const resume = continueMessage();
-  check('续跑正文与监工共用同一句来源前缀', resume?.content?.[0]?.text === BODY && BODY === NOTICE_PREFIX + RESUME_TEXT, JSON.stringify(resume?.content));
+  check('续跑正文与进度汇报共用同一句来源前缀', resume?.content?.[0]?.text === BODY && BODY === NOTICE_PREFIX + RESUME_TEXT, JSON.stringify(resume?.content));
   check('续跑正文以来源说明开头', resume?.content?.[0]?.text?.startsWith('这条通知来自插件「优雅注入」'), JSON.stringify(resume?.content?.[0]?.text));
   check('续跑正文说明服务中断', RESUME_TEXT.startsWith('因为服务中断') && BODY === NOTICE_PREFIX + RESUME_TEXT, JSON.stringify(BODY));
   check('续跑正文点名子代理唤起方式', RESUME_TEXT.includes('list_agents') && RESUME_TEXT.includes('send_message'), JSON.stringify(RESUME_TEXT));
@@ -176,12 +187,12 @@ function makeAgent({ events = [], header = {}, status = 'idle', seen } = {}) {
     && resume.source.summary.startsWith('这条通知来自插件「优雅注入」')
     && BODY.startsWith(resume.source.summary.replace(/…$/u, '')));
 
-  const supervise = superviseMessage();
-  check('监工正文逐字匹配', supervise?.content?.[0]?.text === NOTICE_PREFIX + '汇报当前任务进度', JSON.stringify(supervise?.content));
-  check('监工正文开头声明来源', supervise?.content?.[0]?.text?.startsWith('这条通知来自插件「优雅注入」'), JSON.stringify(supervise?.content?.[0]?.text));
-  check('监工正文常量一致', SUPERVISE_TEXT === '汇报当前任务进度');
-  check('监工来源是 graceful-inject', supervise?.source?.kind === SOURCE_KIND, JSON.stringify(supervise?.source));
-  check('监工带 notice 摘要', supervise?.source?.form === 'notice' && typeof supervise?.source?.summary === 'string');
+  const progress = progressMessage();
+  check('进度汇报正文逐字匹配', progress?.content?.[0]?.text === NOTICE_PREFIX + PROGRESS_TEXT, JSON.stringify(progress?.content));
+  check('进度汇报正文开头声明来源', progress?.content?.[0]?.text?.startsWith('这条通知来自插件「优雅注入」'), JSON.stringify(progress?.content?.[0]?.text));
+  check('进度汇报文本要求汇报后继续执行', PROGRESS_TEXT.includes('汇报当前任务进度') && PROGRESS_TEXT.includes('继续执行当前任务'), JSON.stringify(PROGRESS_TEXT));
+  check('进度汇报来源是 graceful-inject', progress?.source?.kind === SOURCE_KIND, JSON.stringify(progress?.source));
+  check('进度汇报带 notice 摘要', progress?.source?.form === 'notice' && typeof progress?.source?.summary === 'string');
 }
 
 // ── 3. resume · 恢复时判定：interrupted 才续跑 ─────────────────────────────
@@ -619,244 +630,127 @@ const DEAD_PID = 2147483647;
   check('启动扫描：子代理会话不接管并删标记', result.resumed.length === 0 && resolved.length === 0 && existsSync(join(directory, 's-sub')) === false);
 }
 
-// ── 9. supervise · 运行中注入：打断 → steer 汇报 → followup 接回任务 ──────
+// ── 9. progress · 每 N 个 step/end 用 steer 注入一次，不打断 ────────────────
+/** 步骤结束事件。 */
+const stepEnd = (turn = 1, step = 1) => ({ type: 'step/end', data: { turn, step } });
+
 {
   const { ctx, seen, agents } = makeCtx();
-  agents.set('sess-1', makeAgent({ status: 'running', events: [start(1), pendingCall()], seen }));
-  const handler = createSuperviseHandler(ctx, { supervise: true, superviseText: '运行时改过的监工文本' });
-  const { req, res, out } = makeExchange('POST', '/graceful-inject/supervise?session=sess-1');
-  await handler(req, res);
-  check('监工返回 200', out.status === 200, String(out.status));
-  await settle();
-  check('运行中回 mode=interrupt', out.body?.ok === true && out.body?.mode === 'interrupt', JSON.stringify(out.body));
-  check('运行中先打断当前步骤（可能卡在长等待工具）', seen.cancels.length === 1, String(seen.cancels.length));
-  check('打断原因是用户点击', seen.cancels[0]?.cause?.kind === 'user', JSON.stringify(seen.cancels[0]?.cause));
-  check('打断时保留已排队输入', seen.cancels[0]?.options?.keepInbox === true, JSON.stringify(seen.cancels[0]?.options));
-  check('汇报走 steer（步骤边界取走，不排队到下一轮）', seen.steers.length === 1, String(seen.steers.length));
-  check('注入正文用配置文本', seen.steers[0]?.content?.[0]?.text === NOTICE_PREFIX + '运行时改过的监工文本', JSON.stringify(seen.steers[0]?.content));
-  check('打断后自动排一条续跑，任务不会停在半路', seen.followups.length === 1, String(seen.followups.length));
-  check('续跑正文是「接着做完被打断的那一步」', seen.followups[0]?.content?.[0]?.text === NOTICE_PREFIX + AFTER_REPORT_TEXT, JSON.stringify(seen.followups[0]?.content));
-  check('续跑也带 graceful-inject 来源', seen.followups[0]?.source?.kind === SOURCE_KIND && seen.followups[0]?.source?.form === 'notice');
-  check('顺序：先打断，再排汇报，最后排续跑', seen.order.join(',') === 'cancel,steer,followup', JSON.stringify(seen.order));
-  check('200 说明已经排了续跑', out.body?.resume === true, JSON.stringify(out.body));
-  check('200 的 summary 反映实际注入正文', out.body?.summary === NOTICE_PREFIX + '运行时改过的监工文本', JSON.stringify(out.body));
-  check('注入与续跑各落盘一次', seen.flushes === 2, String(seen.flushes));
-}
-{
-  // 空闲时不打断，直接 steer 开一轮。
-  const { ctx, seen, agents } = makeCtx();
-  agents.set('sess-1', makeAgent({ seen }));
-  const handler = createSuperviseHandler(ctx, { supervise: true });
-  const { req, res, out } = makeExchange('POST', '/graceful-inject/supervise?session=sess-1');
-  await handler(req, res);
-  check('空闲时回 mode=steer', out.body?.mode === 'steer', JSON.stringify(out.body));
-  check('空闲时不打断', seen.cancels.length === 0, String(seen.cancels.length));
-  check('空闲时没有被打断的任务，不排续跑', seen.followups.length === 0 && out.body?.resume === false, JSON.stringify({ followups: seen.followups.length, resume: out.body?.resume }));
-  check('没配文本时注入默认那句', seen.steers[0]?.content?.[0]?.text === NOTICE_PREFIX + SUPERVISE_TEXT, JSON.stringify(seen.steers[0]?.content));
-}
-{
-  // 打断时这一步只是模型在吐文字（没有工具在飞）：没有半路的工作，不排续跑。
-  const { ctx, seen, agents } = makeCtx();
-  agents.set('sess-1', makeAgent({ status: 'running', events: [start(1), ...settledCall()], seen }));
-  const handler = createSuperviseHandler(ctx, { supervise: true });
-  const { req, res, out } = makeExchange('POST', '/graceful-inject/supervise?session=sess-1');
-  await handler(req, res);
-  await settle();
-  check('打断时没有跑一半的工具调用就只汇报', seen.cancels.length === 1 && seen.followups.length === 0, JSON.stringify({ cancels: seen.cancels.length, followups: seen.followups.length }));
-  check('这种情况响应回 resume=false', out.body?.resume === false, JSON.stringify(out.body));
-}
-{
-  check('hasPendingToolCall 认没结果的那次调用', hasPendingToolCall({ ownEvents: () => [start(1), pendingCall()] }) === true);
-  check('hasPendingToolCall 不认已有结果的调用', hasPendingToolCall({ ownEvents: () => [start(1), ...settledCall()] }) === false);
-  check('hasPendingToolCall 空日志为假', hasPendingToolCall({ ownEvents: () => [] }) === false);
-  check('hasPendingToolCall 没有 ownEvents 时为假', hasPendingToolCall({}) === false);
-}
-{
-  // 续跑等到「汇报那一轮跑完」（whenIdle 落定）才排，期间不在队列里露面。
-  const { ctx, seen, agents } = makeCtx();
-  const agent = makeAgent({ status: 'running', events: [start(1), pendingCall()], seen });
-  let release;
-  agent.whenIdle = () => new Promise((resolve) => {
-    release = resolve;
-  });
-  agents.set('sess-1', agent);
-  const handler = createSuperviseHandler(ctx, { supervise: true });
-  const { req, res, out } = makeExchange('POST', '/graceful-inject/supervise?session=sess-1');
-  await handler(req, res);
-  await settle();
-  check('whenIdle 未落定时不排续跑', seen.followups.length === 0, String(seen.followups.length));
-  check('这种情况下响应仍说明会续跑', out.body?.resume === true, JSON.stringify(out.body));
-  release();
-  await settle();
-  check('whenIdle 落定后补上续跑', seen.followups.length === 1, String(seen.followups.length));
-  check('续跑正文与打断时一致', seen.followups[0]?.content?.[0]?.text === NOTICE_PREFIX + AFTER_REPORT_TEXT, JSON.stringify(seen.followups[0]?.content));
-  check('续跑之后落盘', seen.flushes === 2, String(seen.flushes));
-}
-{
-  // 续跑排不上（例如宿主版本没有 followup）不能连累这次点击：汇报照常注入，回 200 只是 resume=false。
-  const { ctx, seen, agents } = makeCtx();
-  const agent = makeAgent({ status: 'running', events: [start(1), pendingCall()], seen });
-  agent.followup = () => {
-    throw new Error('no followup');
-  };
-  agents.set('sess-1', agent);
-  const handler = createSuperviseHandler(ctx, { supervise: true });
-  const { req, res, out } = makeExchange('POST', '/graceful-inject/supervise?session=sess-1');
-  await handler(req, res);
-  await settle();
-  check('续跑排失败仍回 200 且汇报已注入', out.status === 200 && seen.steers.length === 1, JSON.stringify({ status: out.status, steers: seen.steers.length }));
-  check('续跑排失败不影响响应里的续跑承诺', out.body?.resume === true, JSON.stringify(out.body));
-  check('续跑排失败记一条 warn', seen.warns.some((text) => text.includes('未能排上续跑')), JSON.stringify(seen.warns));
-}
-
-// ── 10. supervise · 开关关闭 → 409，不注入 ─────────────────────────────────
-{
-  const { ctx, seen, agents } = makeCtx();
-  agents.set('sess-1', makeAgent({ seen }));
-  const handler = createSuperviseHandler(ctx, { supervise: false });
-  const { req, res, out } = makeExchange('POST', '/graceful-inject/supervise?session=sess-1');
-  await handler(req, res);
-  check('关闭时回 409（防御分支）', out.status === 409 && out.body?.code === 'disabled', JSON.stringify(out.body));
-  check('关闭时不注入', seen.steers.length === 0, String(seen.steers.length));
-}
-
-// ── 11. supervise · 方法 / 会话 id / Agent 的拒绝面 ────────────────────────
-{
-  const { ctx, seen, agents } = makeCtx();
-  agents.set('sess-1', makeAgent({ seen }));
-  const handler = createSuperviseHandler(ctx, { supervise: true });
-
-  const get = makeExchange('GET', '/graceful-inject/supervise?session=sess-1');
-  await handler(get.req, get.res);
-  check('GET 被拒（有副作用，只认 POST）', get.out.status === 405 && get.out.body?.code === 'method', JSON.stringify(get.out.body));
-
-  const missing = makeExchange('POST', '/graceful-inject/supervise');
-  await handler(missing.req, missing.res);
-  check('缺 session 回 400', missing.out.status === 400 && missing.out.body?.code === 'bad-session', JSON.stringify(missing.out.body));
-
-  const bad = makeExchange('POST', '/graceful-inject/supervise?session=../etc');
-  await handler(bad.req, bad.res);
-  check('畸形 session 回 400', bad.out.status === 400 && bad.out.body?.code === 'bad-session', JSON.stringify(bad.out.body));
-
-  const cold = makeExchange('POST', '/graceful-inject/supervise?session=gone-1');
-  await handler(cold.req, cold.res);
-  check('没有活跃 Agent 回 404', cold.out.status === 404 && cold.out.body?.code === 'no-agent', JSON.stringify(cold.out.body));
-
-  const remote = makeExchange('POST', '/graceful-inject/supervise?session=sess-1', '10.0.0.9');
-  await handler(remote.req, remote.res);
-  check('非本机来源回 403（回落判定）', remote.out.status === 403 && remote.out.body?.code === 'remote', JSON.stringify(remote.out.body));
-
-  check('五种拒绝都没有注入', seen.steers.length === 0, String(seen.steers.length));
-}
-
-// ── 12. supervise · 信任判定优先用宿主 connection.isTrusted ────────────────
-{
-  const untrusted = makeCtx({ connection: { isTrusted: () => false } });
-  untrusted.agents.set('sess-1', makeAgent({ seen: untrusted.seen }));
-  const handler = createSuperviseHandler(untrusted.ctx, { supervise: true });
-  const box = makeExchange('POST', '/graceful-inject/supervise?session=sess-1');
-  await handler(box.req, box.res);
-  check('connection 判不可信时回 403（即便来源是 loopback）', box.out.status === 403 && box.out.body?.code === 'remote', JSON.stringify(box.out.body));
-  check('不可信来源不注入', untrusted.seen.steers.length === 0, String(untrusted.seen.steers.length));
-
-  const trusted = makeCtx({ connection: { isTrusted: () => true } });
-  trusted.agents.set('sess-1', makeAgent({ seen: trusted.seen }));
-  const okHandler = createSuperviseHandler(trusted.ctx, { supervise: true });
-  const ok = makeExchange('POST', '/graceful-inject/supervise?session=sess-1', '192.168.1.5');
-  await okHandler(ok.req, ok.res);
-  check('connection 判可信时放行（不只看 remoteAddress）', ok.out.status === 200, String(ok.out.status));
-}
-{
-  check('connection 服务缺失时回落 loopback：::1 放行', trustedRequest({ get: () => undefined }, { socket: { remoteAddress: '::1' } }) === true);
-  check('connection 服务缺失时回落 loopback：127.0.0.1 放行', trustedRequest({ get: () => undefined }, { socket: { remoteAddress: '127.0.0.1' } }) === true);
-  check('connection 服务缺失时回落 loopback：::ffff:127.0.0.1 放行', trustedRequest({ get: () => undefined }, { socket: { remoteAddress: '::ffff:127.0.0.1' } }) === true);
-  check('connection 服务缺失时回落 loopback：局域网地址拒绝', trustedRequest({ get: () => undefined }, { socket: { remoteAddress: '192.168.1.5' } }) === false);
-  check('loopback 判定：没有 socket 拒绝', isLoopbackRequest({}) === false);
-  check('loopback 判定：空地址拒绝', isLoopbackRequest({ socket: {} }) === false);
-  check('loopback 判定：IPv6 回环放行', isLoopbackRequest({ socket: { remoteAddress: '::1' } }) === true);
-  check('loopback 判定：IPv4 映射回环放行', isLoopbackRequest({ socket: { remoteAddress: '::ffff:127.0.0.1' } }) === true);
-}
-
-// ── 12b. supervise · 10 秒节流 ─────────────────────────────────────────────
-{
-  const { ctx, seen, agents } = makeCtx();
-  agents.set('sess-1', makeAgent({ seen }));
-  const handler = createSuperviseHandler(ctx, { supervise: true });
-
-  const first = makeExchange('POST', '/graceful-inject/supervise?session=sess-1');
-  await handler(first.req, first.res);
-  check('节流：第一次放行', first.out.status === 200, String(first.out.status));
-
-  const second = makeExchange('POST', '/graceful-inject/supervise?session=sess-1');
-  await handler(second.req, second.res);
-  check('节流：10 秒内第二次回 429', second.out.status === 429 && second.out.body?.code === 'throttled', JSON.stringify(second.out.body));
-  check('节流：只注入了一条', seen.steers.length === 1, String(seen.steers.length));
-  const retryAfter = second.out.body?.retryAfter;
-  check('节流：retryAfter 是 1..10 秒', Number.isInteger(retryAfter) && retryAfter >= 1 && retryAfter <= 10, String(retryAfter));
-
-  // 时间前进 11 秒：同一会话重新放行。
-  const realNow = Date.now;
-  Date.now = () => realNow() + 11000;
-  try {
-    const third = makeExchange('POST', '/graceful-inject/supervise?session=sess-1');
-    await handler(third.req, third.res);
-    check('节流：窗口过去后放行', third.out.status === 200, String(third.out.status));
-    check('节流：注入第二条', seen.steers.length === 2, String(seen.steers.length));
-  } finally {
-    Date.now = realNow;
+  agents.set('sess-1', makeAgent({ status: 'running', seen }));
+  const session = { id: 'sess-1', header: {}, ownEvents: () => [] };
+  const controller = createProgressController(ctx, { progressText: '运行时改过的汇报文本' });
+  let fired = 0;
+  for (let i = 1; i <= 11; i += 1) {
+    if (controller.onEvent(session, stepEnd(1, i))) fired += 1;
   }
+  check('前 11 步不注入', seen.steers.length === 0 && fired === 0, JSON.stringify({ steers: seen.steers.length, fired }));
+  const hit = controller.onEvent(session, stepEnd(1, 12));
+  await Promise.resolve();
+  check('第 12 步触发一次注入', hit === true && seen.steers.length === 1, JSON.stringify({ hit, steers: seen.steers.length }));
+  check('注入正文是来源前缀 + 配置文本', seen.steers[0]?.content?.[0]?.text === NOTICE_PREFIX + '运行时改过的汇报文本', JSON.stringify(seen.steers[0]?.content));
+  check('注入带自定义来源与 notice 摘要', seen.steers[0]?.source?.kind === SOURCE_KIND && seen.steers[0]?.source?.form === 'notice' && typeof seen.steers[0]?.source?.summary === 'string');
+  check('只用 steer，不 cancel 不 followup', seen.cancels.length === 0 && seen.followups.length === 0 && seen.order.join(',') === 'steer', JSON.stringify({ order: seen.order, cancels: seen.cancels.length, followups: seen.followups.length }));
+  check('第 13 步不重复注入', controller.onEvent(session, stepEnd(1, 13)) === false && seen.steers.length === 1, String(seen.steers.length));
+  for (let i = 14; i <= 24; i += 1) controller.onEvent(session, stepEnd(1, i));
+  await Promise.resolve();
+  check('再完成 12 步（第 24 步）注入第二次', seen.steers.length === 2, String(seen.steers.length));
 }
 {
-  // 不同会话各有自己的窗口。
+  const { ctx, seen, agents } = makeCtx();
+  agents.set('sess-1', makeAgent({ seen }));
+  const session = { id: 'sess-1', header: {}, ownEvents: () => [] };
+  const controller = createProgressController(ctx);
+  for (let i = 1; i <= 12; i += 1) controller.onEvent(session, stepEnd(1, i));
+  await Promise.resolve();
+  check('没配文本时注入默认那段', seen.steers[0]?.content?.[0]?.text === NOTICE_PREFIX + PROGRESS_TEXT, JSON.stringify(seen.steers[0]?.content));
+}
+{
+  // 计数跨回合不清零：6 步 + turn/end + 6 步 = 第 12 步触发。
+  const { ctx, seen, agents } = makeCtx();
+  agents.set('sess-1', makeAgent({ seen }));
+  const session = { id: 'sess-1', header: {}, ownEvents: () => [] };
+  const controller = createProgressController(ctx);
+  for (let i = 1; i <= 6; i += 1) controller.onEvent(session, stepEnd(1, i));
+  controller.onEvent(session, end(1, 'completed'));
+  for (let i = 1; i <= 5; i += 1) controller.onEvent(session, stepEnd(2, i));
+  check('跨回合累计：前 11 步仍不注入', seen.steers.length === 0, String(seen.steers.length));
+  controller.onEvent(session, stepEnd(2, 6));
+  await Promise.resolve();
+  check('跨回合累计：第 12 步注入', seen.steers.length === 1, String(seen.steers.length));
+}
+{
+  // 只认 step/end；step/start、assistant/message、turn/end 等都不计数。
+  const { ctx, seen, agents } = makeCtx();
+  agents.set('sess-1', makeAgent({ seen }));
+  const session = { id: 'sess-1', header: {}, ownEvents: () => [] };
+  const controller = createProgressController(ctx, { progressEvery: 1 });
+  controller.onEvent(session, { type: 'step/start', data: { turn: 1, step: 1 } });
+  controller.onEvent(session, { type: 'assistant/message', data: { turn: 1, step: 1 } });
+  controller.onEvent(session, start(1));
+  controller.onEvent(session, end(1, 'completed'));
+  controller.onEvent(session, undefined);
+  check('非 step/end 事件不注入', seen.steers.length === 0, String(seen.steers.length));
+  controller.onEvent(session, stepEnd());
+  await Promise.resolve();
+  check('step/end 命中', seen.steers.length === 1, String(seen.steers.length));
+}
+{
+  // 会话隔离：两个会话各自从 0 数。
   const { ctx, seen, agents } = makeCtx();
   agents.set('sess-a', makeAgent({ seen }));
   agents.set('sess-b', makeAgent({ seen }));
-  const handler = createSuperviseHandler(ctx, { supervise: true });
-  const a = makeExchange('POST', '/graceful-inject/supervise?session=sess-a');
-  await handler(a.req, a.res);
-  const b = makeExchange('POST', '/graceful-inject/supervise?session=sess-b');
-  await handler(b.req, b.res);
-  check('节流按会话隔离：另一个会话不受影响', a.out.status === 200 && b.out.status === 200, JSON.stringify({ a: a.out.status, b: b.out.status }));
-  check('节流按会话隔离：两条都注入', seen.steers.length === 2, String(seen.steers.length));
+  const a = { id: 'sess-a', header: {}, ownEvents: () => [] };
+  const b = { id: 'sess-b', header: {}, ownEvents: () => [] };
+  const controller = createProgressController(ctx, { progressEvery: 3 });
+  controller.onEvent(a, stepEnd()); controller.onEvent(a, stepEnd());
+  controller.onEvent(b, stepEnd()); controller.onEvent(b, stepEnd());
+  check('会话隔离：两边都未满 3 步', seen.steers.length === 0, String(seen.steers.length));
+  controller.onEvent(b, stepEnd());
+  await Promise.resolve();
+  check('会话隔离：只有满 3 步的 sess-b 注入', seen.steers.length === 1, String(seen.steers.length));
+  controller.onEvent(a, stepEnd());
+  await Promise.resolve();
+  check('会话隔离：sess-a 第 3 步才注入', seen.steers.length === 2, String(seen.steers.length));
 }
 {
-  // 没有 Agent / 不可信的请求不该占用窗口：修好后立刻能注入。
+  // 子代理不催汇报；没有活跃 Agent 的会话安全跳过。
   const { ctx, seen, agents } = makeCtx();
-  const handler = createSuperviseHandler(ctx, { supervise: true });
-  const cold = makeExchange('POST', '/graceful-inject/supervise?session=sess-1');
-  await handler(cold.req, cold.res);
-  check('节流：404 不占窗口', cold.out.status === 404 && seen.steers.length === 0, JSON.stringify(cold.out.body));
-  agents.set('sess-1', makeAgent({ seen }));
-  const now = makeExchange('POST', '/graceful-inject/supervise?session=sess-1');
-  await handler(now.req, now.res);
-  check('节流：404 之后立刻可注入', now.out.status === 200 && seen.steers.length === 1, JSON.stringify({ status: now.out.status, steers: seen.steers.length }));
+  agents.set('sess-sub', makeAgent({ seen }));
+  const sub = { id: 'sess-sub', header: { origin: 'subagent' }, ownEvents: () => [] };
+  const controller = createProgressController(ctx, { progressEvery: 1 });
+  check('子代理会话不注入', controller.onEvent(sub, stepEnd()) === false && seen.steers.length === 0, String(seen.steers.length));
+  const orphan = { id: 'sess-gone', header: {}, ownEvents: () => [] };
+  check('没有活跃 Agent 时跳过不抛错', controller.onEvent(orphan, stepEnd()) === false, 'threw');
 }
-
-// ── 13. state · 开关快照 ───────────────────────────────────────────────────
 {
-  const on = makeExchange('GET', '/graceful-inject/state');
-  createStateHandler({ resume: true, supervise: true })(on.req, on.res);
-  check('state 报告两个功能都开', on.out.body?.ok === true && on.out.body?.resume === true && on.out.body?.supervise === true, JSON.stringify(on.out.body));
-  check('state 带回默认监工文本', on.out.body?.superviseText === SUPERVISE_TEXT, JSON.stringify(on.out.body?.superviseText));
-
-  const custom = makeExchange('GET', '/graceful-inject/state');
-  createStateHandler({ resume: true, supervise: true, superviseText: '自定义监工' })(custom.req, custom.res);
-  check('state 带回运行时配置的监工文本', custom.out.body?.superviseText === '自定义监工', JSON.stringify(custom.out.body?.superviseText));
-
-  const off = makeExchange('GET', '/graceful-inject/state');
-  createStateHandler({ resume: false, supervise: false })(off.req, off.res);
-  check('state 报告两个功能都关', off.out.body?.resume === false && off.out.body?.supervise === false, JSON.stringify(off.out.body));
-
-  const wrong = makeExchange('POST', '/graceful-inject/state');
-  createStateHandler({ resume: true, supervise: true })(wrong.req, wrong.res);
-  check('state 拒绝非 GET', wrong.out.status === 405, String(wrong.out.status));
-
-  const head = makeExchange('HEAD', '/graceful-inject/state');
-  createStateHandler({ resume: true, supervise: true })(head.req, head.res);
-  check('state 接受 HEAD', head.out.status === 200 && head.out.body?.ok === true, JSON.stringify(head.body));
+  // steer 抛错时监听器吞掉异常并记 warn，不能让正在跑的步骤失败。
+  const warns = [];
+  const steers = [];
+  const agent = { steer: (message) => { steers.push(message); throw new Error('steer boom'); } };
+  let listener;
+  const ctx = {
+    logger: { info: () => {}, warn: (text) => warns.push(text) },
+    agents: { get: () => agent },
+    on: (_event, handler) => {
+      listener = handler;
+      return () => {};
+    }
+  };
+  const off = mountProgress(ctx, { progressEvery: 1, progressText: '自定义进度' });
+  let threw;
+  try {
+    listener({ id: 'sess-1', header: {}, ownEvents: () => [] }, stepEnd());
+    await Promise.resolve();
+  } catch (error) {
+    threw = error;
+  }
+  check('进度监听吞掉 steer 异常', threw === undefined, String(threw));
+  check('progressEvery=1 时每次 step/end 注入', steers.length === 1 && steers[0]?.content?.[0]?.text === NOTICE_PREFIX + '自定义进度', JSON.stringify(steers));
+  check('失败记一条 warn', warns.some((text) => text.includes('进度汇报注入失败')), JSON.stringify(warns));
+  check('mountProgress 返回释放函数', typeof off === 'function');
 }
 
-// ── 14. apply · 装配面：开关决定注册哪些端点与监听 ────────────────────────
+// ── 14. apply · 装配面：开关决定注册哪些监听，没有按钮端点 ────────────────
 /** 假插件 ctx：记录 webServer 路由与事件监听；effect 立即执行。 */
 function makePluginCtx() {
   const routes = [];
@@ -891,28 +785,44 @@ function makePluginCtx() {
 }
 {
   const { ctx, routes, listeners } = makePluginCtx();
-  apply(ctx, { resume: true, supervise: true });
-  check('全开：注册 state 与 supervise 两个端点', routes.map((route) => route.path).sort().join(',') === '/graceful-inject/state,/graceful-inject/supervise', JSON.stringify(routes.map((route) => route.path)));
-  check('全开：挂 agent/created 监听', listeners.some((entry) => entry.event === 'agent/created'), JSON.stringify(listeners.map((entry) => entry.event)));
-  check('全开：挂 session/event 监听（维护运行标记）', listeners.some((entry) => entry.event === 'session/event'), JSON.stringify(listeners.map((entry) => entry.event)));
+  apply(ctx, { resume: true, progress: true });
+  check('全开：不注册任何 HTTP 端点（按钮与 state 已删）', routes.length === 0, JSON.stringify(routes.map((route) => route.path)));
+  check('全开：挂 agent/created 监听（续跑）', listeners.filter((entry) => entry.event === 'agent/created').length === 1, JSON.stringify(listeners.map((entry) => entry.event)));
+  check('全开：session/event 有两个监听（续跑标记 + 自动进度）', listeners.filter((entry) => entry.event === 'session/event').length === 2, JSON.stringify(listeners.map((entry) => entry.event)));
 }
 {
   const { ctx, routes, listeners } = makePluginCtx();
-  apply(ctx, { resume: false, supervise: false });
-  check('全关：只注册 state 端点', routes.length === 1 && routes[0].path === '/graceful-inject/state', JSON.stringify(routes.map((route) => route.path)));
-  check('全关：不挂 agent/created 监听', listeners.length === 0, JSON.stringify(listeners.map((entry) => entry.event)));
+  apply(ctx, { resume: false, progress: false });
+  check('全关：不挂任何监听', listeners.length === 0, JSON.stringify(listeners.map((entry) => entry.event)));
+  check('全关：不注册任何端点', routes.length === 0, JSON.stringify(routes.map((route) => route.path)));
 }
 {
+  // 只开自动进度：按 progressEvery 注入进度通知，没有续跑监听。
   const { ctx, routes, listeners } = makePluginCtx();
-  apply(ctx, { resume: true, supervise: false });
-  check('只关 supervise：不注册注入端点', routes.every((route) => route.path !== '/graceful-inject/supervise'), JSON.stringify(routes.map((route) => route.path)));
-  check('只关 supervise：续跑监听还在', listeners.some((entry) => entry.event === 'agent/created') && listeners.some((entry) => entry.event === 'session/event'));
+  const steers = [];
+  ctx.agents.get = () => ({ steer: (message) => steers.push(message) });
+  apply(ctx, { resume: false, progress: true, progressEvery: 2, progressText: '集成测试汇报' });
+  check('只开 progress：不挂 agent/created 监听', listeners.some((entry) => entry.event === 'agent/created') === false);
+  check('只开 progress：只有一个 session/event 监听', listeners.filter((entry) => entry.event === 'session/event').length === 1);
+  const listener = listeners.find((entry) => entry.event === 'session/event');
+  listener.handler({ id: 'sess-int', header: {}, ownEvents: () => [] }, stepEnd(1, 1));
+  check('只开 progress：第 1 步不注入', steers.length === 0, String(steers.length));
+  listener.handler({ id: 'sess-int', header: {}, ownEvents: () => [] }, stepEnd(1, 2));
+  await Promise.resolve();
+  check('只开 progress：第 2 步按配置注入', steers.length === 1 && steers[0]?.content?.[0]?.text === NOTICE_PREFIX + '集成测试汇报', JSON.stringify(steers[0]?.content));
+  check('只开 progress：不注册任何端点', routes.length === 0, JSON.stringify(routes.map((route) => route.path)));
 }
 {
+  // 只开续跑：step/end 不触发任何进度注入。
   const { ctx, routes, listeners } = makePluginCtx();
-  apply(ctx, { resume: false, supervise: true });
-  check('只关 resume：注册两个端点', routes.length === 2, JSON.stringify(routes.map((route) => route.path)));
-  check('只关 resume：不挂续跑监听', listeners.length === 0, JSON.stringify(listeners.map((entry) => entry.event)));
+  const steers = [];
+  ctx.agents.get = () => ({ steer: (message) => steers.push(message) });
+  apply(ctx, { resume: true, progress: false });
+  check('只关 progress：不注册任何端点', routes.length === 0, JSON.stringify(routes.map((route) => route.path)));
+  check('只关 progress：只剩续跑的 session/event 监听', listeners.filter((entry) => entry.event === 'session/event').length === 1 && listeners.some((entry) => entry.event === 'agent/created'));
+  const listener = listeners.find((entry) => entry.event === 'session/event');
+  for (let i = 1; i <= 15; i += 1) listener.handler({ id: 'sess-off', header: {}, ownEvents: () => [] }, stepEnd(1, i));
+  check('只关 progress：15 个 step/end 也不注入', steers.length === 0, String(steers.length));
 }
 // apply 注册的 agent/created 监听必须吞掉判定异常（否则会话创建失败）。
 {
@@ -921,7 +831,7 @@ function makePluginCtx() {
   ctx.logger.warn = (text) => warns.push(text);
   const agents = new Map();
   ctx.agents.get = (id) => agents.get(id);
-  apply(ctx, { resume: true, supervise: false });
+  apply(ctx, { resume: true, progress: false });
   const listener = listeners.find((entry) => entry.event === 'agent/created');
   const agent = { id: 's9', session: { header: {}, ownEvents: () => { throw new Error('boom'); } } };
   let threw;
@@ -932,14 +842,14 @@ function makePluginCtx() {
   }
   check('装配后的 agent/created 监听吞异常（不阻断会话创建）', threw === undefined, String(threw));
   check('吞异常时记了 warn', warns.some((line) => line.includes('续跑判定失败')), JSON.stringify(warns));
-  check('只注册 state 端点时不耽误其它装配', routes.length === 1 && routes[0].path === '/graceful-inject/state');
+  check('没有按钮端点时其它装配照常', routes.length === 0);
 }
 
 // 插件卸载：effect disposer 必须能安全调用。真实 ctx.inject 返回 Fiber（thenable 对象），
 // 不是 disposer——cleanup 里若把它当函数调用，卸载时会抛 TypeError。
 {
   const { ctx, disposers } = makePluginCtx();
-  apply(ctx, { resume: true, supervise: true });
+  apply(ctx, { resume: true, progress: true });
   let threw;
   try {
     for (const dispose of disposers) dispose();
@@ -961,7 +871,7 @@ function makePluginCtx() {
       { id: 'sess-idle', session: { header: {}, ownEvents: () => [start(1), end(1, 'completed')] } },
       { id: 'sess-sub', session: { header: { origin: 'subagent' }, ownEvents: () => [start(1)] } }
     ];
-    apply(ctx, { resume: true, supervise: false });
+    apply(ctx, { resume: true, progress: false });
     check('热重载补记：正在跑（未收尾）的会话写标记', existsSync(join(hmrHome, MARKER_DIR, 'sess-live')));
     check('热重载补记：已收尾的会话不写标记', existsSync(join(hmrHome, MARKER_DIR, 'sess-idle')) === false);
     check('热重载补记：子代理会话不写标记', existsSync(join(hmrHome, MARKER_DIR, 'sess-sub')) === false);
@@ -977,7 +887,7 @@ function makePluginCtx() {
   process.env.DSH_HOME = eventsHome;
   try {
     const { ctx, listeners } = makePluginCtx();
-    apply(ctx, { resume: true, supervise: false });
+    apply(ctx, { resume: true, progress: false });
     const listener = listeners.find((entry) => entry.event === 'session/event');
     listener.handler({ id: 'sess-ev', header: {} }, { type: 'turn/start' });
     check('session/event：turn/start 写运行标记', existsSync(join(eventsHome, MARKER_DIR, 'sess-ev')));

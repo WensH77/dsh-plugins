@@ -6,37 +6,38 @@
  *   - `resume`（续跑）：DSH 因崩溃/被强杀/关闭超时退出后，本轮被补记为 `interrupted`
  *     的会话自动投递一条带来源标记的「服务中断，继续执行」（含子代理重新唤起的指引）。默认开。触发面两个：会话被打开时，
  *     以及宿主启动时扫描上次运行中的会话并在后台接管（不需要先点开它）。
- *   - `supervise`（监工）：会话标题栏的秒表按钮，点击后往当前会话注入
- *     「汇报当前任务进度」。默认开。
+ *   - `progress`（自动进度汇报）：每完成 `progressEvery` 步（默认 12），用 `agent.steer`
+ *     注入一条「汇报当前任务进度，然后继续」的通知。不打断当前步骤，模型会在同一段对话里
+ *     直接回复进度。默认开。
  *
- * 开关写在 profile 的 `cordis.patch.yml` 里（见 README「配置」），关掉的模块既不注册
- * 监听也不注册端点；浏览器端按钮读 `GET /graceful-inject/state` 决定画不画。
+ * 开关写在 profile 的 `cordis.patch.yml` 里（见 README「配置」），关掉的模块不注册任何监听。
+ * 0.11.0 起不再有标题栏按钮和 HTTP 端点。
  *
  * 两个功能都只做「投递一条带来源的消息」这一件事，不碰会话内容；续跑例外地在
  * `<DSH_HOME>/graceful-inject/running/` 里维护运行标记（见 lib/resume.js）。
- * 具体实现见 lib/resume.js 与 lib/supervise.js。
+ * 具体实现见 lib/resume.js 与 lib/progress.js。
  */
 import z from '@deepseek-ai/schemastery';
+import { mountProgress, normalizeProgressEvery, normalizeProgressText, DEFAULT_PROGRESS_EVERY, PROGRESS_TEXT } from './progress.js';
 import { mountResume } from './resume.js';
-import { createStateHandler, createSuperviseHandler, SUPERVISE_TEXT } from './supervise.js';
 
 const name = 'graceful-inject';
-/** 宿主服务：两个功能都用 agents；续跑还要 timer，监工还要 webServer。 */
-const inject = ['agents', 'sessions', 'timer', 'webServer'];
+/** 宿主服务：两个功能都用 agents；续跑还要 sessions 与 timer。 */
+const inject = ['agents', 'sessions', 'timer'];
 
 /**
- * 两个功能的开关，以及监工注入的文本。
+ * 两个功能的开关，以及自动进度汇报的步数与注入文本。
  *
- * 模块是独立的：关掉 `resume` 不影响监工按钮，关掉 `supervise` 也照常自动续跑。
- * 两个都关掉时插件只剩状态端点（用来告诉浏览器端别画按钮），等价于停用。
+ * 模块是独立的：关掉 `resume` 不影响自动进度汇报，关掉 `progress` 也照常自动续跑。
  *
- * `superviseText` 是**运行时**可改的：写进 profile 的 `cordis.patch.yml` 后，dsh 的热重载
- * 会重建插件实例、重新读这个值，下一次点击就注入新文本，不需要重启进程。
+ * `progressEvery` / `progressText` 是**运行时**可改的：写进 profile 的 `cordis.patch.yml` 后，
+ * dsh 的热重载会重建插件实例、重新读这些值，不需要重启进程。
  */
 const Config = z.object({
   resume: z.boolean().default(true),
-  supervise: z.boolean().default(true),
-  superviseText: z.string().default(SUPERVISE_TEXT)
+  progress: z.boolean().default(true),
+  progressEvery: z.number().step(1).min(1).default(DEFAULT_PROGRESS_EVERY),
+  progressText: z.string().default(PROGRESS_TEXT)
 });
 
 /**
@@ -47,29 +48,15 @@ const Config = z.object({
 function apply(ctx, config) {
   const options = {
     resume: config?.resume !== false,
-    supervise: config?.supervise !== false,
-    // 空字符串没有意义（注入一条空消息），回落默认文本。
-    superviseText: typeof config?.superviseText === 'string' && config.superviseText.trim() !== ''
-      ? config.superviseText
-      : SUPERVISE_TEXT
+    progress: config?.progress !== false,
+    progressEvery: normalizeProgressEvery(config?.progressEvery),
+    progressText: normalizeProgressText(config?.progressText)
   };
 
-  // 状态端点在两个功能都关闭时也要在：它是浏览器端唯一的开关信号。
-  ctx.effect(() => ctx.webServer.register({
-    kind: 'exact',
-    path: '/graceful-inject/state',
-    handler: createStateHandler(options)
-  }), 'graceful-inject: state endpoint');
-
-  if (options.supervise) {
-    ctx.effect(() => ctx.webServer.register({
-      kind: 'exact',
-      path: '/graceful-inject/supervise',
-      handler: createSuperviseHandler(ctx, options)
-    }), 'graceful-inject: supervise endpoint');
-    ctx.logger.info('graceful-inject: 功能二 supervise 已启用（按钮 → POST /graceful-inject/supervise）');
+  if (options.progress) {
+    ctx.effect(() => mountProgress(ctx, options), 'graceful-inject: progress listener');
   } else {
-    ctx.logger.info('graceful-inject: 功能二 supervise 已关闭（不注册端点，浏览器端不画按钮）');
+    ctx.logger.info('graceful-inject: 功能二 progress 已关闭（不监听步骤，不注入进度汇报）');
   }
 
   if (options.resume) {

@@ -29,16 +29,15 @@ import { mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFile
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { boundContextSummary, createUserMessage } from '@deepseek-ai/dsh-llm';
-import { SOURCE_KIND } from './source.js';
-import { NOTICE_PREFIX } from './supervise.js';
+import { NOTICE_PREFIX, SOURCE_KIND } from './source.js';
 
 /** 自动投递的正文（模型看得到的那半句）。模型两种都懂，这里跟 UI 默认语言走中文。 */
 const TEXT = '因为服务中断，上一轮回复停下了，请继续执行任务。可能有子代理没处理完：先用 list_agents 查看清单，再用 send_message 给对应子代理发消息唤起协作；已经做完的部分不要重做。';
 /**
- * 注入正文：和监工共用同一句来源说明，再接 {@link TEXT} 那段状态说明。
+ * 注入正文：和自动进度汇报共用同一句来源说明，再接 {@link TEXT} 那段状态说明。
  *
  * `source` 只影响 Chat 的渲染；模型只看到正文。不写来源说明，模型会把插件注入当成
- * 用户手打的要求——和监工的理由一样。
+ * 用户手打的要求——和自动进度汇报的理由一样。
  */
 const BODY = NOTICE_PREFIX + TEXT;
 /** 等 Agent 就绪的轮询间隔与上限（约 10 秒）。 */

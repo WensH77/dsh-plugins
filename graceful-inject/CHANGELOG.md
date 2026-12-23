@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.11.0
+
+- **监工按钮与手动注入功能已删除**：去掉会话标题栏的秒表按钮、浏览器端 `lib/client.js`、
+  `GET /graceful-inject/state`、`POST /graceful-inject/supervise`，以及点击时的
+  `cancel` → `steer` → `followup` 打断/续跑逻辑。插件现在是纯宿主端，没有客户端代码与 HTTP 端点。
+- **改为每 12 步自动汇报进度**：插件监听 `session/event` 的 `step/end`，按会话累计步骤数，
+  满 `progressEvery`（默认 12）步就调用 `agent.steer` 注入一条进度汇报请求并清零计数。
+  计数跨回合保留；子代理会话不注入。
+- **不再打断**：只用 `steer`，它在最近一个步骤边界被取走，是当前回合内的上下文注入；
+  不调用 `agent.cancel`，不中止正在跑的工具，也不排 `followup`。模型收到请求后，进度作为
+  一条普通助手消息直接出现在同一段对话里。
+- 默认汇报文本改为「简要汇报当前任务进度（已完成什么、接下来做什么），然后继续执行当前任务，
+  不要停下来等确认。」——回合中间的请求必须明确要求汇报后继续，否则模型可能只汇报一句就
+  结束当前轮。
+- 配置键由 `supervise` / `superviseText` 改为 `progress` / `progressEvery` / `progressText`；
+  默认 `progress: true`、`progressEvery: 12`。都可在 profile 的 `cordis.patch.yml` 运行时修改。
+- 注入放在微任务里执行：`session/event` 回调中同步 `steer` 会重入 session append 被宿主拒绝，
+  微任务等发布调用栈退出后再 `steer`，仍能赶在下一步认领 inbox 之前生效。
+- 测试：删除浏览器端 `test/client-smoke.mjs`；宿主端 smoke 改为覆盖自动进度的 12 步计数、
+  跨回合累计、清零、会话隔离、子代理跳过、异常吞掉、只用 `steer` 不 `cancel`/`followup`，
+  以及无端点装配面（147 项）。
+
 ## 0.10.1
 
 - 监工秒表按钮从会话标题栏左侧 actions 区移到右侧工具区，用 flex `order` 排在「更多」之后、

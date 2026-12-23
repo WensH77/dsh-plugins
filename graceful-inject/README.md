@@ -5,17 +5,16 @@
 | 功能 | 开关 | 做什么 |
 |---|---|---|
 | **续跑**（resume） | `resume` | 上一轮没跑完的会话在宿主启动后自动投递一条「这条通知来自插件「优雅注入」…，因为服务中断，上一轮回复停下了，请继续执行任务。可能有子代理没处理完……」。两种没跑完的形态都认：被强杀 / 崩溃留下的未闭合轮次，以及正常重启（Ctrl-C / SIGTERM）时宿主 dispose 补的 `aborted/disposed` 收尾。正文会点名用 `list_agents` + `send_message` 把没处理完的子代理唤起，宿主启动时会后台接管这些会话，**不需要先点开那个会话** |
-| **监工**（supervise） | `supervise` | 会话标题栏出现一个秒表图标，点一下打断当前步骤、注入「…汇报当前任务进度」，再自动排一条「接着做完被打断的任务」把它接回去 |
+| **自动进度汇报**（progress） | `progress` | 每完成 12 个步骤，用 `steer` 注入一条「汇报当前任务进度，然后继续执行当前任务」，模型会在同一段对话里直接回复进度；**不打断当前步骤**，也不再需要按按钮 |
 
 两者共用一条通道：宿主往会话里投递一条**带自定义来源**的消息，聊天里能看出它不是用户
 打的，而不是一条用户气泡；模型收到的仍然是那句指令。区别在投递时机与 Chat 的呈现：
 
 - 续跑用 `followup`，永远开一轮新工作，Chat 显示为「收到执行请求」的触发条目；
-- 监工的汇报用 `steer`：Agent 正在跑时在最近一个步骤边界被消费，是**上下文注入**（不新开轮）；
+- 自动进度汇报用 `steer`：Agent 正在跑时在最近一个步骤边界被消费，是**上下文注入**（不新开轮）；
   Agent 空闲时 `steer` 会直接开一轮，这时才是触发条目；
-- 监工打断之后的续跑用 `followup`：单独一轮，Chat 里是第二条触发条目。
 
-## 配置：两个开关 + 一段可运行时改的注入文本
+## 配置：两个开关 + 汇报间隔与注入文本
 
 配置写在 profile 的 `cordis.patch.yml` 里，按行 id 覆盖：
 
@@ -24,41 +23,40 @@
 - id: graceful-inject
   config:
     resume: false
-    supervise: true
-    superviseText: '汇报当前任务进度'
+    progress: true
+    progressEvery: 12
+    progressText: '简要汇报当前任务进度（已完成什么、接下来做什么），然后继续执行当前任务，不要停下来等确认。'
 ```
 
 注意宿主 patch 的语义是**整行 config 替换**，不是合并：想只关一个，另一个也要写全。
 
-`superviseText` 就是按钮注入的那句话，默认值就是上面这句。**改它保存即生效**：dsh 会热重载
-配置、重建插件实例，不用重启进程，下一次点击就注入新文本；按钮的提示（`aria-label`）也取自
-这里，页面重新挂载后同步。空字符串没有意义，会被回落成默认文本。
+`progressEvery` 是每多少步汇报一次，正整数，默认 `12`；`progressText` 是注入的请求文本，
+默认值就是上面那句。**改它们保存即生效**：dsh 会热重载配置、重建插件实例，不用重启进程。
+空字符串或非法步数会被回落成默认值。
 
 注入时正文前面会自动加一句来源说明，模型看到的是：
 
 ```
-这条通知来自插件「优雅注入」（dsh-plugin-graceful-inject），<superviseText>
+这条通知来自插件「优雅注入」（dsh-plugin-graceful-inject），<progressText>
 ```
 
-`superviseText` 只配后半句；前缀固定，避免模型把插件通知当成用户手打的要求。按钮提示只显示
-后半句。
+`progressText` 只配后半句；前缀固定，避免模型把插件通知当成用户手打的要求。
 
 | 键 | 默认 | 作用 |
 |---|---|---|
 | `resume` | `true` | 续跑开关 |
-| `supervise` | `true` | 监工开关（关掉即不注册端点、不画按钮） |
-| `superviseText` | 「汇报当前任务进度」 | 监工注入的文本（续跑由插件另排，不需要在这句里写「别停」） |
+| `progress` | `true` | 自动进度汇报开关（关掉即不监听步骤、不注入消息） |
+| `progressEvery` | `12` | 每多少步汇报一次（正整数） |
+| `progressText` | 见上 | 注入的汇报请求文本 |
 
-| resume | supervise | 结果 |
+| resume | progress | 结果 |
 |---|---|---|
 | `true` | `true` | 两个功能都开（默认） |
 | `false` | `true` | 只出不续跑：崩溃恢复后会话停在原地 |
-| `true` | `false` | 只续跑：不注册监工端点，标题栏不画秒表 |
-| `false` | `false` | 插件只剩一个状态端点，等价于停用 |
+| `true` | `false` | 只续跑：不监听步骤，不汇报进度 |
+| `false` | `false` | 两个功能都关，等价于停用 |
 
-关掉 `supervise` 时宿主**不注册** `/graceful-inject/supervise`；浏览器端每次挂载都读
-`GET /graceful-inject/state`，读到 `supervise: false` 就不画按钮——开关只有一处事实来源，
-客户端没有自己的第二套配置（也不缓存探测结果，运行期关掉后重新挂载即生效）。
+0.11.0 起**没有标题栏按钮，也没有 HTTP 端点**：开关只在 profile 配置里，宿主按其直接装配监听。
 
 ## 功能一：续跑（resume）
 
@@ -93,7 +91,7 @@
 3. **会话被打开/恢复时**（`agent/created`）：直接读该会话在内存里的事件（`session.ownEvents()`），
    取最后一条 `turn/end` 的 reason。
 4. 只有 reason 是 `interrupted` 时才投递一条消息（`agent/created` 这条路；启动扫描那条路还认
-   `aborted/disposed`，见上节），正文和监工共用同一句来源说明，后面接服务中断与子代理唤起的说明：
+   `aborted/disposed`，见上节），正文和进度汇报共用同一句来源说明，后面接服务中断与子代理唤起的说明：
 
    ```js
    agent.followup(createUserMessage({
@@ -140,63 +138,39 @@ Session；seed 不发 `session/event`。所以在事件流上永远抓不到 `in
 判定是幂等的：续跑本身会开出新的一轮，把「最后一条 `turn/end`」推进到 `completed`，下次
 恢复就不会再触发。
 
-## 功能二：监工（supervise）
+## 功能二：自动进度汇报（progress）
 
 ### 工作方式
 
-1. 浏览器端在 `conversation.session.header.utilities` 挂一个 28px 的秒表图标按钮（`order: 30`），
-   靠 flex `order` 排在「更多」之后、Todo 入口左侧；按钮与 Todo 同为 28px / 8px 圆角的工具按钮。
-2. 点击 → `POST /graceful-inject/supervise?session=<id>`。
-3. 宿主取该会话的活跃 Agent。**正在跑就打断，然后「汇报 + 续跑」两条消息**：
+1. 插件监听 `session/event`，只数 `step/end` 事件。一个步骤指宿主的一次模型调用加上它请求的
+   工具执行；`step/start`、`assistant/message`、`turn/end` 等事件不计数。
+2. 每个会话单独计数「自上次汇报请求以来已完成的步骤数」，达到 `progressEvery`（默认 12）时
+   调一次 `agent.steer(汇报请求)` 并把计数清零。计数**跨回合保留**，不因 `turn/end` 清零；
+   子代理会话（`header.origin === 'subagent'`）不注入。
+3. **注入只用 `steer`，不再调用 `agent.cancel`，也不再排 `followup` 续跑**：`steer` 在最近
+   一个步骤边界被取走，是当前回合内的上下文注入，不中止正在执行的工具，也不会开启打断后的
+   第二段对话。模型收到请求后，进度会作为一条普通的助手消息直接出现在同一段对话里。
+4. 请求正文明确要求「汇报进度后继续执行当前任务，不要停下来等确认」：这条通知在回合中间作为
+   用户消息出现，不写清楚模型可能只汇报一句就结束当前轮。正文格式：
 
-   ```js
-   if (agent.status === 'running') agent.cancel({ kind: 'user' }, { keepInbox: true })
-   agent.steer(汇报消息)                 // 在取消收敛后开新一轮，先把进度说出来
-   if (打断过) agent.whenIdle()          // 等汇报那一轮跑完
-                 .then(() => agent.followup(续跑消息))  // 再开一轮，把任务接回去
+   ```
+   这条通知来自插件「优雅注入」（dsh-plugin-graceful-inject），简要汇报当前任务进度
+   （已完成什么、接下来做什么），然后继续执行当前任务，不要停下来等确认。
    ```
 
-   - `steer` 只在步骤边界被取走，Agent 卡在 300 秒的等待工具里时等到黄花菜凉，所以运行中
-     先 `cancel({ keepInbox: true })` 中止当前步骤。`cancel` 会丢弃排队中的 `steer`，所以
-     提交顺序必须是 `cancel` → `steer` → `followup`。
-   - **`cancel` 中止的是整轮，不只是当前步骤**。只排汇报的话，模型说完进度这一轮就以
-     `aborted` 收尾，被打断的工作没有人接——这正是 0.8.x 的行为。所以打断之后还要排一条
-     `followup` 把任务接回去。
-   - 这条 `followup` **要等汇报那一轮结束再排**，不能在打断的当下就排：`cancel` 之后提交
-     的任何唤醒输入都会被宿主改投到「下一轮」队列，聊天里显示成输入框上方一条可编辑的
-     排队消息（带 ↑ 按钮），看起来就像没发出去。等 `agent.whenIdle()` 落定再排，它才是
-     自己那一轮唯一的普通消息，Chat 里是正常的触发条目。
-   - **只有打断时确实有工具跑到一半才排续跑**：取消之前扫会话事件，有 `tool/call` 没有配对
-     `tool/result` 才算「半路的工作」。模型只是在输出文字、还没挑工具时被打断，汇报那一轮
-     会自然接着往下做，再排一轮续跑只是多一条空转的「收到执行请求」。
-   - 续跑正文（`AFTER_REPORT_TEXT`）：`这条通知来自插件「优雅注入」…，接着执行刚才被监工
-     打断的任务：被打断的那一步没做完就继续做完，已经做完就只回一句结论，不要等我确认。`
-     被打断的工具调用落盘成 `tool call aborted` 的错误结果（跑没跑完不确定），所以明说那一步
-     没做完就重做。
-   - Agent 空闲时没有可打断的步骤：只 `steer` 开一轮，不 `cancel`、也不排续跑。
+   带自定义来源（`source.kind = graceful-inject`、`form: 'notice'`），Chat 里显示为触发条目
+   而不是用户气泡。
+5. 插件热重载或重启后，各会话计数从 0 重新开始；不维护磁盘状态，不改会话内容。
+6. `progress: false` 时不注册进度监听、不注入任何消息。注入失败只记 warn，不影响当前步骤。
+7. `session/event` 是 append 提交后的同步广播，回调里直接 `agent.steer` 会再次往 session append
+   inbox 事件，被宿主的「append 进行中不可重入」保护拒绝。真正注入放在 `queueMicrotask` 里，
+   等本次发布调用栈退出后执行；微任务仍赶在下一步 `preStep` 认领 inbox 之前，消息会被下一步看到。
 
-4. flush 落盘。反馈只有两层：图标短暂变色（成功绿 1.6 秒、失败红 3 秒），失败原因写进
-   按钮的 `aria-label`（读屏可读）与控制台。**不画浮层提示**：这个槽位在标题栏内，
-   `overflow: clip`，绝对定位的浮层会被裁掉。
-5. 同一会话 **10 秒最多注入一条**：窗口内的重复请求回 `429 throttled` 与剩余秒数
-   （`retryAfter`），客户端显示「10 秒内只能催一次，N 秒后再试」。节流按会话隔离，
-   多个标签页和脚本直调共用同一个窗口。
+### 为什么不再打断
 
-### 为什么运行中要打断
-
-`steer` 虽然能插进当前轮，但要等最近一个步骤边界——一个 300 秒的等待工具就把它挡住。
-监工按钮的语义是「现在告诉我」，所以运行中先 `cancel` 中止当前步骤，再 `steer` 唤醒一轮。
-空转的 Agent 没有可打断的步骤，直接 `steer` 就会开一轮（宿主文档：an idle driver starts a turn）。
-
-打断的代价是当前步骤被中止，所以「汇报」必须配一条「续跑」：只打断不续跑，一次催进度
-就变成一次终止任务。客户端会在会话里看到两条触发条目——汇报一条、续跑一条。
-
-### 为什么不是用户消息
-
-会话的每一轮都必须有输入（Agent 的入口只有 `send` / `followup` / `steer` / `inject`，
-没有「空轮」）。走 `session.prompt()` 会产生 `source.kind = 'user'` 的消息——聊天里就是
-一条用户气泡，和手打没区别。带自定义来源的消息 Chat 会按来源渲染（续跑 / idle steer 是
-触发条目，运行中 steer 是上下文注入行），模型收到的仍然是一句指令。
+旧版监工按钮的语义是「现在告诉我」，所以运行中先 `cancel` 再 `steer`，并补一条 `followup`
+把任务接回去。代价是当前工具调用被中止、对话被切成两段。自动进度汇报按固定步数触发，紧跟
+步骤边界，用 `steer` 就能在下一步被模型看到，不需要为了让汇报立刻出现而打断工具执行。
 
 ## 安装
 
@@ -206,9 +180,9 @@ dsh plugin --profile web add 'git+https://github.com/WensH77/dsh-plugins.git#pat
 dsh plugin --profile web add ./graceful-inject
 ```
 
-宿主半段（`lib/index.js` 与两个功能模块）是进程内加载：dsh 的 profile hmr 通常能直接重载
+插件是纯宿主半段（`lib/index.js` 与两个功能模块），进程内加载：dsh 的 profile hmr 通常能直接重载
 已装的插件，看到 `cordis.patch.yml` 的 config 变更也会重载对应行；没生效时重启 `dsh web`。
-浏览器端（`lib/client.js`）刷新页面即可。
+0.11.0 起没有浏览器端代码，不需要刷新页面。
 
 从旧版 `dsh-plugin-auto-resume` 升级时：先 `dsh plugin --profile web remove dsh-plugin-auto-resume`，
 再装本插件。旧插件是纯宿主、没有按钮，卸载不会留下客户端残留。
@@ -233,41 +207,31 @@ dsh plugin --profile web add ./graceful-inject
 - 续跑投递失败只记一条 warn，不重试，避免和崩溃循环互相喂饭。
 - 两条注入文本都固定为中文。要按界面语言区分（英文发 `continue` / `report progress`）
   需要改宿主侧来源，目前没做。
-- **监工只在有活跃 Agent 的会话上可用**。宿主重启后打开的历史会话、或已经结束的会话，
-  端点会回 `404 no-agent`，按钮点了会显示说明而不是静默失败。
-- **监工端点只接受本部署可信页面**：自定义 `webServer` 路由不经过 api-gateway 的远程
-  访问鉴权，而一次注入有副作用（会让当前会话继续跑）。所以 handler 优先用宿主
-  `connection.isTrusted(req)`——和 `/api` 同一套判定：Host 必须属于本部署、
-  `Sec-Fetch-Site: cross-site` 直接拒、带 `Origin` 时必须与 Host 同源，挡住 DNS rebinding
-  与别的网页发起的跨站请求；没有 `connection` 服务时回落到 loopback 来源检查（403 `remote`）。
+- **自动进度汇报只对当前活着的 Agent 生效**：会话没有活跃 Agent 时步骤事件不会发生，也就
+  不会注入；插件不保留跨进程的步数，重启后从 0 开始数。
+- 进度汇报告诉模型「汇报后继续」，是否确实继续由模型判断；插件不再用 `followup` 强制续跑。
+- 0.11.0 已删除标题栏秒表按钮、浏览器端 `lib/client.js`、`/graceful-inject/state` 与
+  `/graceful-inject/supervise` 端点。
 
 ## 测试
 
 ```bash
 npm test
-# = node test/smoke.mjs && node test/client-smoke.mjs
+# = node test/smoke.mjs
 ```
 
-- `test/smoke.mjs`：宿主端，用假 ctx 驱动 `createResumeController`、启动扫描与两个 handler，覆盖
-  turn/end 读取、恢复判定、运行中跳过、去重、超时放弃、运行标记读写（临时 `DSH_HOME` 隔离）、
-  启动扫描的接管/跳过面（未收尾、disposed 收尾、已收尾、已归档、子代理、本进程/活进程标记、
-  读日志失败、接管失败，以及「会话已被用户提前点开」时补投）、
-  方法/会话 id/无 Agent/不可信页面的拒绝面、`connection.isTrusted` 与 loopback 回落、state 快照
-  （含 HEAD）、两种消息的正文与来源标记（含共用来源前缀）、Config 默认值，以及 `apply` 的装配面
-  （四个开关组合各注册哪些端点与监听，含热重载补记运行标记、disposed 收尾保留标记）。
-- `test/client-smoke.mjs`：浏览器端，在 vm 沙箱里加载工厂包装的 `lib/client.js`。除了槽位
-  注册、`sessionId` 注入、端点构造、失败文案映射、开关探测（含失败降级、不缓存），还用
-  一个最小 hooks 运行时**真的渲染组件**：开关放行后画按钮、点击发一次 POST、成功变绿、
-  失败变红并把原因写进 `aria-label`、开关关闭时渲染空。
+- `test/smoke.mjs`：宿主端，用假 ctx 驱动 resume、progress 与 `apply` 装配。覆盖续跑判定、
+  启动扫描与运行标记，自动进度汇报的 12 步计数（含跨回合、清零、会话隔离、子代理跳过、
+  异常只记 warn、只用 steer 不 cancel/followup），消息正文与来源标记，配置默认值与非法值回落，
+  以及装配面（没有按钮端点、开关决定监听注册）。
 
 ## 文件
 
 - `lib/index.js`：装配两个模块 + `Config` 开关。
 - `lib/resume.js`：功能一（事件监听 + 运行标记 + 启动扫描 + followup 投递）。
-- `lib/supervise.js`：功能二（消息构造 + 两个端点 handler）。
-- `lib/source.js`：两个功能共用的 `source.kind = 'graceful-inject'`。
-- `lib/client.js`：浏览器端秒表按钮。
-- `test/*.mjs`：上面两套 smoke。
+- `lib/progress.js`：功能二（步数统计 + 自动注入进度汇报 + `progressMessage`）。
+- `lib/source.js`：两个功能共用的来源标记 `source.kind = 'graceful-inject'` 与 `NOTICE_PREFIX`。
+- `test/smoke.mjs`：宿主端 smoke。
 - `locale/*.json`：插件管理页显示的标题与说明。
 - `cordis.patch.yml`：bundle 补丁层（含默认开关）。
 
