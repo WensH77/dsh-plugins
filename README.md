@@ -97,7 +97,7 @@ node todo-tab/test/smoke.mjs                         # todo-tab 宿主端（91 �
 node todo-tab/test/client-smoke.mjs                  # todo-tab 浏览器端（49 项：注册面/渲染/打开失败文案）
 node --test context-xray/test/smoke.mjs              # context-xray（22 项：拆块/归因折扣/体积校准/两张清单/工具注册）
 node dsh-version-check/test/smoke.mjs                # dsh-version-check 契约快照 + client 渲染（189 项）
-node graceful-inject/test/smoke.mjs                  # 宿主端（163 项：续跑判定/每 12 步自动汇报进度/未汇报补发/只用 steer 不打断/来源前缀/装配面）
+node graceful-inject/test/smoke.mjs                  # 宿主端（179 项：续跑判定/每 12 步自动汇报进度/未汇报补发/只用 steer 不打断/来源前缀/装配面）
 node --test what-doing/test/smoke.mjs                # what-doing（16 项：注册表/长期保留/自动保底/新回合替换/强制调用/跨会话可见/注入/自动收尾）
 node ask-cursor/test/smoke.mjs                       # ask-cursor 宿主端（45 项：工具名筛选/并发计数/清理/装配面/二进制）
 node session-delete/test/smoke.mjs                   # 宿主端（58 项：门禁/删除覆盖面/先磁盘后账本/幂等重试/老布局）

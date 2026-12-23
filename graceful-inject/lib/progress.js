@@ -15,9 +15,17 @@
  * 投递时序：`session/event` 是 append 提交后的同步广播，回调里直接 `agent.steer` 会重入
  * append，所以注入放在微任务里；而宿主在 `step/end` 之后会同步走下一步的 `preStep` 并先把
  * 当时为空的 inbox 认领掉，微任务才轮到。于是注入的消息通常要到**再下一步**才以
- * `user/message` 出现在会话里（step/end N 触发 → step N+2 的 user/message）。补发的判定
- * 因此从观察到自己的 `user/message` 开始，不能从注入调用开始数，否则会把还没轮到模型的
- * 那一步误判成「模型没有汇报」而重复催。
+ * `user/message` 出现在会话里（step/end N 触发 → step N+2 的 user/message）；若 N 是回合的
+ * 最后一步（没有任何工具调用），宿主会先 `await` 一次 turn-stopping 的串行通知，微任务得以
+ * 先插入 inbox，提醒会在 N+1 被认领。异常路径里 `turn/end` 可能先于微任务同步落下，所以
+ * `turn/end` 会把排队中的注入一并作废，微任务执行前也再校验消息归属，绝不 steer 一条过期提醒。
+ * 补发的判定因此从观察到自己的 `user/message` 开始，不能从注入调用开始数，否则会把还没轮到
+ * 模型的那一步误判成「模型没有汇报」而重复催。
+ *
+ * 一条提醒还没兑现（既没写出可见文字，也没到补发上限）时，优先走补发/放弃，不开启新的正常
+ * 周期；这样 progressEvery 很小时（1、2、3）补发也不会被新提醒覆盖。计数只在真的排上注入
+ * 后才清零；注入后连续 MAX_UNARMED_STEPS 个 `step/end` 都看不到自己的 `user/message`
+ *（例如消息被取消清掉了 inbox），也放弃这条提醒，避免堵住后面的周期。
  *
  * 消息带自定义来源（`source.kind = graceful-inject` + `form: 'notice'`），聊天里是
  * 触发条目而不是用户气泡——用户没说过这句话，是插件说的。
@@ -49,6 +57,8 @@ const PROGRESS_RETRY_TEXT = '上一次进度提醒之后没有出现面向用户
 const RETRY_AFTER_STEPS = 1;
 /** 每次提醒最多补发几次。 */
 const MAX_RETRIES = 2;
+/** 注入后最多等多少个 `step/end` 还看不到自己的 `user/message` 提交，就认为这条提醒丢了。 */
+const MAX_UNARMED_STEPS = 4;
 
 /** 把配置里的步数收敛成正整数，非法值回落默认值。 */
 function normalizeProgressEvery(value) {
@@ -125,22 +135,25 @@ function createProgressController(ctx, options = {}) {
   const schedule = (sessionId, kind, message, retries) => {
     if (pending.has(sessionId)) return false;
     pending.set(sessionId, message);
-    outstanding.set(sessionId, { id: message.id, armed: false, missed: 0, retries });
+    outstanding.set(sessionId, { id: message.id, armed: false, missed: 0, unarmed: 0, retries });
     queueMicrotask(() => {
-      const queued = pending.get(sessionId) ?? message;
+      // 微任务跑之前这条注入可能已经被作废（turn/end 收尾、插件重载）：绝不能再 steer。
+      if (pending.get(sessionId) !== message) return;
       pending.delete(sessionId);
+      const current = outstanding.get(sessionId);
+      if (current === undefined || current.id !== message.id) return;
       try {
         const agent = ctx.agents.get(sessionId);
         if (agent === undefined) {
-          outstanding.delete(sessionId);
+          if (outstanding.get(sessionId)?.id === message.id) outstanding.delete(sessionId);
           return;
         }
-        agent.steer(queued);
+        agent.steer(message);
         ctx.logger?.info?.(kind === 'retry'
           ? 'graceful-inject: 会话 ' + sessionId + ' 的进度汇报没有产出可见文字，已补发进度汇报请求'
           : 'graceful-inject: 会话 ' + sessionId + ' 已完成 ' + every + ' 步，已注入进度汇报请求');
       } catch (error) {
-        outstanding.delete(sessionId);
+        if (outstanding.get(sessionId)?.id === message.id) outstanding.delete(sessionId);
         ctx.logger?.warn?.('graceful-inject: 进度汇报注入失败（不影响当前步骤）: ' + String(error?.message ?? error));
       }
     });
@@ -166,6 +179,8 @@ function createProgressController(ctx, options = {}) {
     }
     // 本轮结束了还没写文字，就不再追着补发；下一轮由新的进度周期负责。
     if (type === 'turn/end') {
+      // 连还没执行的注入也一起作废：轮次已结束，不能让它迟到后进 inbox 或新开一轮。
+      pending.delete(sessionId);
       outstanding.delete(sessionId);
       return false;
     }
@@ -174,23 +189,37 @@ function createProgressController(ctx, options = {}) {
     if (agent === undefined) return false;
 
     const count = (steps.get(sessionId) ?? 0) + 1;
-    if (count >= every) {
-      steps.set(sessionId, 0);
-      // 只用 steer：运行中在最近一个步骤边界被取走，不打断任何工具调用。
-      return schedule(sessionId, 'progress', progressMessage(text), 0);
-    }
     steps.set(sessionId, count);
 
-    if (state === undefined || !state.armed) return false;
-    state.missed += 1;
-    if (state.missed < RETRY_AFTER_STEPS) return false;
-    state.missed = 0;
-    if (state.retries >= MAX_RETRIES) {
-      outstanding.delete(sessionId);
-      ctx.logger?.warn?.('graceful-inject: 会话 ' + sessionId + ' 连续 ' + (MAX_RETRIES + 1) + ' 次进度提醒仍未产出可见文字，等下一周期再试');
-      return false;
+    const waiting = outstanding.get(sessionId);
+    if (waiting !== undefined) {
+      if (!waiting.armed) {
+        // 提醒还没以 user/message 提交给模型：多半是注入微任务排在下一步认领之后，
+        // 通常隔一两步就会被认领。等太久说明消息被清掉/丢了，放弃这条提醒。
+        waiting.unarmed += 1;
+        if (waiting.unarmed < MAX_UNARMED_STEPS) return false;
+        outstanding.delete(sessionId);
+        ctx.logger?.warn?.('graceful-inject: 会话 ' + sessionId + ' 的进度提醒迟迟没有提交给模型，放弃本次提醒');
+      } else {
+        waiting.missed += 1;
+        if (waiting.missed < RETRY_AFTER_STEPS) return false;
+        if (waiting.retries >= MAX_RETRIES) {
+          outstanding.delete(sessionId);
+          ctx.logger?.warn?.('graceful-inject: 会话 ' + sessionId + ' 连续 ' + (MAX_RETRIES + 1) + ' 次进度提醒仍未产出可见文字，等下一周期再试');
+        } else if (schedule(sessionId, 'retry', progressRetryMessage(), waiting.retries + 1)) {
+          return true;
+        } else {
+          // 没排上（同一会话另有注入在排队）：保持 missed，下一步再试。
+          return false;
+        }
+      }
     }
-    return schedule(sessionId, 'retry', progressRetryMessage(), state.retries + 1);
+
+    if (count < every) return false;
+    // 只在真的排上微任务后才清计数；否则保留计数，下一步再试。
+    if (!schedule(sessionId, 'progress', progressMessage(text), 0)) return false;
+    steps.set(sessionId, 0);
+    return true;
   };
 
   return { every, onEvent, pending, steps, outstanding, maxRetries: MAX_RETRIES };
@@ -223,6 +252,7 @@ export {
   DEFAULT_PROGRESS_EVERY,
   mountProgress,
   MAX_RETRIES,
+  MAX_UNARMED_STEPS,
   normalizeProgressEvery,
   normalizeProgressText,
   PROGRESS_REQUIREMENT,

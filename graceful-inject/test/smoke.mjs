@@ -6,6 +6,7 @@
 //   2) 功能二 progress：每 N 个 step/end 用 steer 注入一次进度汇报请求，不 cancel、不 followup；
 //      计数清零、跨会话隔离、子代理跳过、异常只记 warn；<system-reminder> 正文；
 //      user/message 提交后才计步，提交后下一步没写出可见文字时补发（最多 2 次）；
+//      turn/end 作废排队注入、progressEvery 1/2 下补发不被新周期覆盖、未提交超时放弃；
 //   3) 两个消息构造器的正文与来源标记；
 //   4) 配置 schema 的默认值，以及 apply 的装配面（注册哪些监听，不再有按钮端点）。
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -790,6 +791,10 @@ const stepEnd = (turn = 1, step = 1) => ({ type: 'step/end', data: { turn, step 
   await Promise.resolve();
   check('第 10 步注入首次进度请求', seen.steers.length === 1 && seen.steers[0]?.content?.[0]?.text === progressMessage().content[0].text, String(seen.steers.length));
   check('注入后先记为等 user/message 提交（armed=false）', controller.outstanding.get('sess-r')?.armed === false && controller.outstanding.get('sess-r')?.retries === 0 && RETRY_AFTER_STEPS === 1 && MAX_RETRIES === 2, JSON.stringify(controller.outstanding.get('sess-r')));
+  controller.onEvent(session, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '与提醒无关的可见文字' }] } } });
+  check('未提交前（armed=false）的可见文字不清掉待确认', controller.outstanding.has('sess-r') === true && controller.outstanding.get('sess-r')?.armed === false, JSON.stringify(controller.outstanding.get('sess-r')));
+  controller.onEvent(session, { type: 'user/message', data: { id: 'someone-else' } });
+  check('其他 id 的 user/message 不会把它 arm', controller.outstanding.get('sess-r')?.armed === false, JSON.stringify(controller.outstanding.get('sess-r')));
   controller.onEvent(session, onlyThought);
   controller.onEvent(session, stepEnd(1, 11));
   await Promise.resolve();
@@ -847,6 +852,109 @@ const stepEnd = (turn = 1, step = 1) => ({ type: 'step/end', data: { turn, step 
   controller.onEvent(session, stepEnd(2, 1));
   await Promise.resolve();
   check('新的一轮只按正常步数触发', seen.steers.length === 2 && (seen.steers[1]?.content?.[0]?.text ?? '').includes(NOTICE_PREFIX + PROGRESS_TEXT), String(seen.steers.length));
+}
+
+// ── 9c. progress · turn/end 作废排队中的注入；小步数下补发优先于新周期 ───────
+{
+  // 异常收尾时 turn/end 与 step/end 同步相邻，注入的微任务还没跑：不能迟到地 steer。
+  const { ctx, seen, agents } = makeCtx();
+  agents.set('sess-abort', makeAgent({ seen }));
+  const session = { id: 'sess-abort', header: {}, ownEvents: () => [] };
+  const controller = createProgressController(ctx, { progressEvery: 1 });
+  controller.onEvent(session, stepEnd(1, 1));
+  check('注入已排队但微任务还没跑', controller.pending.has('sess-abort') === true && seen.steers.length === 0, JSON.stringify({ pending: controller.pending.has('sess-abort'), steers: seen.steers.length }));
+  controller.onEvent(session, end(1, 'aborted'));
+  await Promise.resolve();
+  check('turn/end 先于微任务：排队注入被作废，不 steer',
+    seen.steers.length === 0 && controller.pending.has('sess-abort') === false && controller.outstanding.has('sess-abort') === false,
+    JSON.stringify({ n: seen.steers.length, pending: controller.pending.has('sess-abort'), out: controller.outstanding.has('sess-abort') }));
+  controller.onEvent(session, stepEnd(2, 1));
+  await Promise.resolve();
+  check('作废之后下一步仍能重新注入', seen.steers.length === 1, String(seen.steers.length));
+}
+{
+  // 微任务还没跑时连续两个 step/end，不能排两条注入，也不能白吞计数。
+  const { ctx, seen, agents } = makeCtx();
+  agents.set('sess-burst', makeAgent({ seen }));
+  const session = { id: 'sess-burst', header: {}, ownEvents: () => [] };
+  const controller = createProgressController(ctx, { progressEvery: 3 });
+  controller.onEvent(session, stepEnd(1, 1));
+  controller.onEvent(session, stepEnd(1, 2));
+  controller.onEvent(session, stepEnd(1, 3));
+  await Promise.resolve();
+  check('同一会话连续 step/end 只排一条注入', seen.steers.length === 1, String(seen.steers.length));
+}
+{
+  // 注入后一直看不到自己的 user/message（例如被取消清掉 inbox）：等够步数就放弃，不堵住后续周期。
+  const { ctx, seen, agents } = makeCtx();
+  agents.set('sess-lost', makeAgent({ seen }));
+  const session = { id: 'sess-lost', header: {}, ownEvents: () => [] };
+  const controller = createProgressController(ctx, { progressEvery: 12 });
+  for (let i = 1; i <= 12; i += 1) controller.onEvent(session, stepEnd(1, i));
+  await Promise.resolve();
+  check('sess-lost：第 12 步注入', seen.steers.length === 1, String(seen.steers.length));
+  for (let i = 13; i <= 15; i += 1) controller.onEvent(session, stepEnd(1, i));
+  check('未提交的前几步还在等，不补发也不清掉', controller.outstanding.has('sess-lost') === true && seen.steers.length === 1, JSON.stringify({ has: controller.outstanding.has('sess-lost'), n: seen.steers.length }));
+  controller.onEvent(session, stepEnd(1, 16));
+  check('等满 4 步仍没提交：放弃该提醒并记 warn', controller.outstanding.has('sess-lost') === false && seen.warns.some((text) => text.includes('迟迟没有提交给模型')), JSON.stringify({ has: controller.outstanding.has('sess-lost'), warns: seen.warns }));
+  check('放弃后步数计数继续（第 16 步 = 注入后第 4 步）', controller.steps.get('sess-lost') === 4, String(controller.steps.get('sess-lost')));
+}
+{
+  // progressEvery=1：补发必须仍然生效，不能被每步都到的「正常周期」冲掉。
+  const { ctx, seen, agents } = makeCtx();
+  agents.set('sess-one', makeAgent({ seen }));
+  const session = { id: 'sess-one', header: {}, ownEvents: () => [] };
+  const controller = createProgressController(ctx, { progressEvery: 1 });
+  const onlyThought = { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'reasoning', text: '想一下' }, { type: 'tool-call', id: 'c1', name: 'read', arguments: '{}' }] } } };
+  let armed = 0;
+  for (let step = 1; step <= 4; step += 1) {
+    const state = controller.outstanding.get('sess-one');
+    if (state !== undefined && !state.armed) {
+      controller.onEvent(session, { type: 'user/message', data: seen.steers.find((m) => m.id === state.id) });
+      armed += 1;
+    }
+    controller.onEvent(session, onlyThought);
+    controller.onEvent(session, stepEnd(1, step));
+    await Promise.resolve();
+  }
+  check('every=1：首条 + 2 次补发 + 新周期首条，共 4 条',
+    seen.steers.length === 4 && armed === 3 && (seen.steers[1]?.content?.[0]?.text ?? '').startsWith('<system-reminder>\n' + NOTICE_PREFIX) && (seen.steers[1]?.content?.[0]?.text ?? '').includes('上一次进度提醒之后'),
+    JSON.stringify({ n: seen.steers.length, armed }));
+  check('every=1：补发到上限后 warn，再从新周期开始', seen.warns.some((text) => text.includes('仍未产出可见文字'))
+    && (seen.steers[3]?.content?.[0]?.text ?? '') === progressMessage().content[0].text && controller.steps.get('sess-one') === 0, JSON.stringify(seen.warns));
+}
+{
+  // progressEvery=2：第 4 步正好又到正常周期，但不能用新提醒覆盖还没兑现的补发。
+  const { ctx, seen, agents } = makeCtx();
+  agents.set('sess-two', makeAgent({ seen }));
+  const session = { id: 'sess-two', header: {}, ownEvents: () => [] };
+  const controller = createProgressController(ctx, { progressEvery: 2 });
+  const onlyThought = { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'reasoning', text: '想一下' }, { type: 'tool-call', id: 'c1', name: 'read', arguments: '{}' }] } } };
+  controller.onEvent(session, stepEnd(1, 1));
+  controller.onEvent(session, stepEnd(1, 2));
+  await Promise.resolve();
+  check('every=2：第 2 步注入首条', seen.steers.length === 1, String(seen.steers.length));
+  controller.onEvent(session, onlyThought);
+  controller.onEvent(session, stepEnd(1, 3));
+  controller.onEvent(session, { type: 'user/message', data: seen.steers[0] });
+  controller.onEvent(session, onlyThought);
+  controller.onEvent(session, stepEnd(1, 4));
+  await Promise.resolve();
+  check('every=2：第 4 步到正常周期时先补发，不覆盖成新的首条',
+    seen.steers.length === 2 && controller.outstanding.get('sess-two')?.retries === 1 && (seen.steers[1]?.content?.[0]?.text ?? '').includes('上一次进度提醒之后'),
+    JSON.stringify({ n: seen.steers.length, st: controller.outstanding.get('sess-two') }));
+  controller.onEvent(session, { type: 'user/message', data: seen.steers[1] });
+  controller.onEvent(session, onlyThought);
+  controller.onEvent(session, stepEnd(1, 5));
+  await Promise.resolve();
+  check('every=2：第二次补发', seen.steers.length === 3 && controller.outstanding.get('sess-two')?.retries === 2, JSON.stringify({ n: seen.steers.length, st: controller.outstanding.get('sess-two') }));
+  controller.onEvent(session, { type: 'user/message', data: seen.steers[2] });
+  controller.onEvent(session, onlyThought);
+  controller.onEvent(session, stepEnd(1, 6));
+  await Promise.resolve();
+  check('every=2：补发到上限后 warn 并开新周期',
+    seen.steers.length === 4 && seen.warns.some((text) => text.includes('仍未产出可见文字')) && controller.steps.get('sess-two') === 0,
+    JSON.stringify({ n: seen.steers.length, warns: seen.warns, steps: controller.steps.get('sess-two') }));
 }
 
 // ── 14. apply · 装配面：开关决定注册哪些监听，没有按钮端点 ────────────────

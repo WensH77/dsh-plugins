@@ -13,11 +13,19 @@
   进度文字」的提醒，最多 2 次，之后放弃并记 warn、等下一个步数周期。出现可见文字即清掉待确认；
   `turn/end` 清掉待确认；补发不重置正常步数计数。补发同样只用 `steer`，不打断、不 `cancel`、
   不 `followup`。
+- 一条提醒没兑现前优先补发/放弃，不开启新的正常周期，计数只在真的排上注入后才清零：修复
+  `progressEvery` 小到 1、2、3 时补发状态被新周期覆盖、补发分支不可达的问题。注入后连续 4 个
+  `step/end` 看不到自己的 `user/message`（例如 inbox 被取消清空）也放弃这条提醒。
+- 修复 `step/end` 后紧接异常收尾时 `turn/end` 早于注入微任务落下、微任务仍把 `steer` 发出去
+  的竞态：`turn/end` 同时清掉排队中的注入，微任务执行前再校验消息 id 归属，过期就不 steer。
 - 修正常被误解的投递时序：`steer` 的微任务晚于下一步 `preStep` 对 inbox 的认领，`step/end` N
-  的注入通常在 step N+2 才以 `user/message` 提交给模型；补发判定以该提交事件为起点，避免把
-  模型还没看到提醒的那一步误判成「没汇报」而重复催。
-- 测试新增 16 项（147 → 163）：system-reminder 包裹与摘要、`user/message` 提交后才计步、
-  可见文字清账、空白文字不算、补发次数上限与 warn、turn/end 清账、补发不重置步数计数。
+  的注入通常在 step N+2 才以 `user/message` 提交给模型；若 N 是回合最后一步（没有工具调用），
+  宿主会先 `await` turn-stopping 的串行通知，微任务得以先插入 inbox，提醒在 N+1 被认领。
+  补发判定以 `user/message` 提交事件为起点，避免把模型还没看到提醒的那一步误判成「没汇报」
+  而重复催。
+- 测试新增 32 项（147 → 179）：system-reminder 包裹与摘要、`user/message` 提交后才计步、
+  可见文字清账、空白文字不算、补发次数上限与 warn、turn/end 清账并作废排队注入、补发不重置
+  步数计数、`progressEvery` 1/2 时补发不被新周期覆盖、未提交超时放弃等。
 
 ## 0.11.0
 
@@ -36,7 +44,8 @@
 - 配置键由 `supervise` / `superviseText` 改为 `progress` / `progressEvery` / `progressText`；
   默认 `progress: true`、`progressEvery: 12`。都可在 profile 的 `cordis.patch.yml` 运行时修改。
 - 注入放在微任务里执行：`session/event` 回调中同步 `steer` 会重入 session append 被宿主拒绝，
-  微任务等发布调用栈退出后再 `steer`，仍能赶在下一步认领 inbox 之前生效。
+  微任务等发布调用栈退出后再 `steer`。（0.11.0 曾写「仍能赶在下一步认领 inbox 之前生效」，
+  实测不成立：下一步 `preStep` 的认领在微任务之前，见 0.12.0 的时序说明。）
 - 测试：删除浏览器端 `test/client-smoke.mjs`；宿主端 smoke 改为覆盖自动进度的 12 步计数、
   跨回合累计、清零、会话隔离、子代理跳过、异常吞掉、只用 `steer` 不 `cancel`/`followup`，
   以及无端点装配面（147 项）。
