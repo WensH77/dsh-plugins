@@ -6,6 +6,19 @@
  * 是上下文注入，不新开轮；**不调用 `agent.cancel`**，当前步骤与工具调用不会被中止。
  * 模型收到后会把进度写成普通的助手消息出现在同一段对话里，然后继续手头任务。
  *
+ * 模型偶尔只看得到通知却只回工具调用，聊天里没有任何进度文字（实测 session-600e1b5c
+ * 最后一轮连续 3 次注入之后都没有产出可见文字）。所以正文包在 `<system-reminder>` 里并
+ * 明确要求「必须是面向用户的普通助手文本，不能只写在思考里，也不能只调用工具」；注入后
+ * 等这条提醒真正以 `user/message` 提交给模型（见下面投递时序），下一步的
+ * `assistant/message` 没有可见 text 块就在该步结束时补发，最多 MAX_RETRIES 次。
+ *
+ * 投递时序：`session/event` 是 append 提交后的同步广播，回调里直接 `agent.steer` 会重入
+ * append，所以注入放在微任务里；而宿主在 `step/end` 之后会同步走下一步的 `preStep` 并先把
+ * 当时为空的 inbox 认领掉，微任务才轮到。于是注入的消息通常要到**再下一步**才以
+ * `user/message` 出现在会话里（step/end N 触发 → step N+2 的 user/message）。补发的判定
+ * 因此从观察到自己的 `user/message` 开始，不能从注入调用开始数，否则会把还没轮到模型的
+ * 那一步误判成「模型没有汇报」而重复催。
+ *
  * 消息带自定义来源（`source.kind = graceful-inject` + `form: 'notice'`），聊天里是
  * 触发条目而不是用户气泡——用户没说过这句话，是插件说的。
  *
@@ -25,6 +38,17 @@ const DEFAULT_PROGRESS_EVERY = 12;
  * 这条通知在回合中间作为一条用户消息出现，不写清楚模型会只汇报一句就结束当前轮。
  */
 const PROGRESS_TEXT = '简要汇报当前任务进度（已完成什么、接下来做什么），然后继续执行当前任务，不要停下来等确认。';
+/**
+ * 跟在汇报请求后面的固定要求：汇报必须以面向用户的助手正文出现。
+ * 模型常把「汇报进度」只写进思考再直接发起工具调用，聊天里看不到任何进度。
+ */
+const PROGRESS_REQUIREMENT = '这是一条自动进度提醒：上面的汇报必须写成面向用户的普通助手文本，出现在回复正文里，不能只写在思考里，也不能只调用工具。';
+/** 上一条提醒没换来可见文字时补发的正文。 */
+const PROGRESS_RETRY_TEXT = '上一次进度提醒之后没有出现面向用户的进度文字。现在先在回复正文里输出一条简短的进度汇报（已完成什么、接下来做什么），写成普通助手文本，不能只写在思考里，也不能只调用工具；然后再继续执行当前任务，不要停下来等确认。';
+/** 提醒以 `user/message` 提交给模型后，隔多少个 `step/end` 还没看到可见文字就补发。 */
+const RETRY_AFTER_STEPS = 1;
+/** 每次提醒最多补发几次。 */
+const MAX_RETRIES = 2;
 
 /** 把配置里的步数收敛成正整数，非法值回落默认值。 */
 function normalizeProgressEvery(value) {
@@ -37,12 +61,35 @@ function normalizeProgressText(value) {
   return typeof value === 'string' && value.trim() !== '' ? value : PROGRESS_TEXT;
 }
 
+/** 以 `<system-reminder>` 形式交给模型，和宿主自己的提醒保持同一种格式。 */
+function reminderBody(text) {
+  return '<system-reminder>\n' + text + '\n</system-reminder>';
+}
+
+/** 助手消息里是否有面向用户的可见文字（只有思考或工具调用不算）。 */
+function isVisibleAssistantText(message) {
+  const content = message?.content;
+  if (!Array.isArray(content)) return false;
+  return content.some(block => block?.type === 'text'
+    && typeof block.text === 'string'
+    && block.text.trim() !== '');
+}
+
 /** 组装那条进度汇报通知。导出一份便于测试直接断言。 */
 function progressMessage(text = PROGRESS_TEXT) {
-  const body = NOTICE_PREFIX + text;
+  const request = NOTICE_PREFIX + text;
   return createUserMessage({
-    content: [{ type: 'text', text: body }],
-    source: { kind: SOURCE_KIND, form: 'notice', summary: boundContextSummary(body) }
+    content: [{ type: 'text', text: reminderBody(request + '\n' + PROGRESS_REQUIREMENT) }],
+    source: { kind: SOURCE_KIND, form: 'notice', summary: boundContextSummary(request) }
+  });
+}
+
+/** 上一条提醒没换来可见文字时的补发通知。 */
+function progressRetryMessage() {
+  const request = NOTICE_PREFIX + PROGRESS_RETRY_TEXT;
+  return createUserMessage({
+    content: [{ type: 'text', text: reminderBody(request) }],
+    source: { kind: SOURCE_KIND, form: 'notice', summary: boundContextSummary(request) }
   });
 }
 
@@ -51,60 +98,102 @@ function progressMessage(text = PROGRESS_TEXT) {
  *
  * @param ctx - 携带 `agents` 的宿主上下文。
  * @param options - `{ progressEvery, progressText }`，缺省每 12 步、默认文本。
- * @returns `{ every, onEvent, steps }`；`onEvent(session, event)` 在事件命中 `step/end`
- *   且累计满 `every` 步时调用 `agent.steer`，返回是否本次注入了通知。
+ * @returns `{ every, onEvent, pending, steps, outstanding, maxRetries }`；
+ *   `onEvent(session, event)` 在事件命中 `step/end` 且累计满 `every` 步时调用
+ *   `agent.steer`，返回是否本次注入了通知；提醒以 `user/message` 提交后，下一步没有
+ *   可见文字时补发，也算本次注入。
  */
 function createProgressController(ctx, options = {}) {
   const every = normalizeProgressEvery(options.progressEvery);
   const text = normalizeProgressText(options.progressText);
   /** sessionId → 自上次注入以来已完成的步数。 */
   const steps = new Map();
-  /** 已经安排了延迟注入、还没执行的会话，避免同一会话重复排。 */
-  const pending = new Set();
+  /**
+   * sessionId → 这条提醒的投递/汇报状态：`{ id, armed, missed, retries }`。
+   * `id` 是注入消息的 id；`armed` 在观察到同 id 的 `user/message` 后才为 true
+   * （steer 的消息通常到再下一步才提交给模型）；之后每步检查模型有没有写出可见文字。
+   */
+  const outstanding = new Map();
+  /** sessionId → 已经排进微任务、还没执行的注入消息。 */
+  const pending = new Map();
 
   /**
-   * `session/event` 是 append 提交后的同步广播；在回调里直接 `agent.steer` 会让
-   * inbox 往同一条 session 再 append 一次，触发宿主的「append 进行中不可重入」保护。
-   * 所以真正注入放到微任务里，等这次 append 的发布调用栈退出后再做。
-   * 微任务在下一步的 `preStep` 认领 inbox 之前执行，因此消息仍会被下一步看到。
+   * 把一条提醒放进 inbox。`session/event` 回调里不能同步 `steer`（append 不可重入），
+   * 所以延迟到微任务；微任务执行前先把状态记为「已注入、等提交」。
+   * @returns 是否成功排上（同一会话已有排上的注入时返回 false）。
    */
-  const schedule = (sessionId) => {
-    if (pending.has(sessionId)) return;
-    pending.add(sessionId);
+  const schedule = (sessionId, kind, message, retries) => {
+    if (pending.has(sessionId)) return false;
+    pending.set(sessionId, message);
+    outstanding.set(sessionId, { id: message.id, armed: false, missed: 0, retries });
     queueMicrotask(() => {
+      const queued = pending.get(sessionId) ?? message;
       pending.delete(sessionId);
       try {
         const agent = ctx.agents.get(sessionId);
-        if (agent === undefined) return;
-        agent.steer(progressMessage(text));
-        ctx.logger?.info?.('graceful-inject: 会话 ' + sessionId + ' 已完成 ' + every + ' 步，已注入进度汇报请求');
+        if (agent === undefined) {
+          outstanding.delete(sessionId);
+          return;
+        }
+        agent.steer(queued);
+        ctx.logger?.info?.(kind === 'retry'
+          ? 'graceful-inject: 会话 ' + sessionId + ' 的进度汇报没有产出可见文字，已补发进度汇报请求'
+          : 'graceful-inject: 会话 ' + sessionId + ' 已完成 ' + every + ' 步，已注入进度汇报请求');
       } catch (error) {
+        outstanding.delete(sessionId);
         ctx.logger?.warn?.('graceful-inject: 进度汇报注入失败（不影响当前步骤）: ' + String(error?.message ?? error));
       }
     });
+    return true;
   };
 
   const onEvent = (session, event) => {
-    if (event?.type !== 'step/end') return false;
     // 子代理的输出不直接给用户看，不催它汇报。
     if (session?.header?.origin === 'subagent') return false;
     const sessionId = session?.id;
     if (typeof sessionId !== 'string' || sessionId === '') return false;
-    const agent = ctx.agents.get(sessionId);
-    if (agent === undefined) return false;
-    const count = (steps.get(sessionId) ?? 0) + 1;
-    if (count < every) {
-      steps.set(sessionId, count);
+    const type = event?.type;
+    const state = outstanding.get(sessionId);
+    // 自己的提醒真正写进会话（模型下一步就能看到）后，才开始等它的进度文字。
+    if (type === 'user/message') {
+      if (state !== undefined && !state.armed && event?.data?.id === state.id) state.armed = true;
       return false;
     }
-    steps.set(sessionId, 0);
-    // 只用 steer：运行中在最近一个步骤边界被取走，不打断任何工具调用。
-    // 不能在 session/event 回调里同步 steer（会重入 session append），延到微任务。
-    schedule(sessionId);
-    return true;
+    // 模型写出了面向用户的文字：这次提醒兑现了。
+    if (type === 'assistant/message') {
+      if (state !== undefined && state.armed && isVisibleAssistantText(event?.data?.message)) outstanding.delete(sessionId);
+      return false;
+    }
+    // 本轮结束了还没写文字，就不再追着补发；下一轮由新的进度周期负责。
+    if (type === 'turn/end') {
+      outstanding.delete(sessionId);
+      return false;
+    }
+    if (type !== 'step/end') return false;
+    const agent = ctx.agents.get(sessionId);
+    if (agent === undefined) return false;
+
+    const count = (steps.get(sessionId) ?? 0) + 1;
+    if (count >= every) {
+      steps.set(sessionId, 0);
+      // 只用 steer：运行中在最近一个步骤边界被取走，不打断任何工具调用。
+      return schedule(sessionId, 'progress', progressMessage(text), 0);
+    }
+    steps.set(sessionId, count);
+
+    if (state === undefined || !state.armed) return false;
+    state.missed += 1;
+    if (state.missed < RETRY_AFTER_STEPS) return false;
+    state.missed = 0;
+    if (state.retries >= MAX_RETRIES) {
+      outstanding.delete(sessionId);
+      ctx.logger?.warn?.('graceful-inject: 会话 ' + sessionId + ' 连续 ' + (MAX_RETRIES + 1) + ' 次进度提醒仍未产出可见文字，等下一周期再试');
+      return false;
+    }
+    return schedule(sessionId, 'retry', progressRetryMessage(), state.retries + 1);
   };
 
-  return { every, onEvent, pending, steps };
+  return { every, onEvent, pending, steps, outstanding, maxRetries: MAX_RETRIES };
 }
 
 /**
@@ -133,8 +222,13 @@ export {
   createProgressController,
   DEFAULT_PROGRESS_EVERY,
   mountProgress,
+  MAX_RETRIES,
   normalizeProgressEvery,
   normalizeProgressText,
+  PROGRESS_REQUIREMENT,
+  PROGRESS_RETRY_TEXT,
   PROGRESS_TEXT,
-  progressMessage
+  progressMessage,
+  progressRetryMessage,
+  RETRY_AFTER_STEPS
 };

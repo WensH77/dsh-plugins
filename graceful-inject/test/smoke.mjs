@@ -4,7 +4,8 @@
 //   1) 功能一 resume：最后一条 turn/end 的读取、恢复时的判定、运行中跳过、去重、超时放弃；
 //      运行标记（turn/start、turn/end）与启动扫描（读磁盘日志确认未收尾 → 后台接管）；
 //   2) 功能二 progress：每 N 个 step/end 用 steer 注入一次进度汇报请求，不 cancel、不 followup；
-//      计数清零、跨会话隔离、子代理跳过、异常只记 warn；
+//      计数清零、跨会话隔离、子代理跳过、异常只记 warn；<system-reminder> 正文；
+//      user/message 提交后才计步，提交后下一步没写出可见文字时补发（最多 2 次）；
 //   3) 两个消息构造器的正文与来源标记；
 //   4) 配置 schema 的默认值，以及 apply 的装配面（注册哪些监听，不再有按钮端点）。
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -32,10 +33,14 @@ import {
   createProgressController,
   DEFAULT_PROGRESS_EVERY,
   mountProgress,
+  MAX_RETRIES,
   normalizeProgressEvery,
   normalizeProgressText,
+  PROGRESS_REQUIREMENT,
   PROGRESS_TEXT,
-  progressMessage
+  progressMessage,
+  progressRetryMessage,
+  RETRY_AFTER_STEPS
 } from '../lib/progress.js';
 import { NOTICE_PREFIX, SOURCE_KIND } from '../lib/source.js';
 
@@ -188,11 +193,29 @@ function makeAgent({ events = [], header = {}, status = 'idle', seen } = {}) {
     && BODY.startsWith(resume.source.summary.replace(/…$/u, '')));
 
   const progress = progressMessage();
-  check('进度汇报正文逐字匹配', progress?.content?.[0]?.text === NOTICE_PREFIX + PROGRESS_TEXT, JSON.stringify(progress?.content));
-  check('进度汇报正文开头声明来源', progress?.content?.[0]?.text?.startsWith('这条通知来自插件「优雅注入」'), JSON.stringify(progress?.content?.[0]?.text));
+  const progressBody = progress?.content?.[0]?.text ?? '';
+  check('进度汇报正文逐字匹配',
+    progressBody === '<system-reminder>\n' + NOTICE_PREFIX + PROGRESS_TEXT + '\n' + PROGRESS_REQUIREMENT + '\n</system-reminder>',
+    JSON.stringify(progressBody));
+  check('进度汇报正文声明来源并明确要求面向用户的文字', progressBody.includes(NOTICE_PREFIX + PROGRESS_TEXT)
+    && progressBody.includes(PROGRESS_REQUIREMENT), JSON.stringify(progressBody));
   check('进度汇报文本要求汇报后继续执行', PROGRESS_TEXT.includes('汇报当前任务进度') && PROGRESS_TEXT.includes('继续执行当前任务'), JSON.stringify(PROGRESS_TEXT));
   check('进度汇报来源是 graceful-inject', progress?.source?.kind === SOURCE_KIND, JSON.stringify(progress?.source));
-  check('进度汇报带 notice 摘要', progress?.source?.form === 'notice' && typeof progress?.source?.summary === 'string');
+  check('进度汇报带 notice 摘要且不含提醒标签', progress?.source?.form === 'notice'
+    && typeof progress?.source?.summary === 'string'
+    && progress.source.summary.startsWith('这条通知来自插件「优雅注入」')
+    && progress.source.summary.includes('<') === false
+    && progressBody.includes(progress.source.summary.replace(/…$/u, '')), JSON.stringify(progress?.source?.summary));
+
+  const retry = progressRetryMessage();
+  const retryBody = retry?.content?.[0]?.text ?? '';
+  check('补发正文也是 system-reminder 并点明上一次没有可见文字',
+    retryBody.startsWith('<system-reminder>\n') && retryBody.endsWith('\n</system-reminder>')
+    && retryBody.includes('上一次进度提醒之后没有出现面向用户的进度文字')
+    && retryBody.includes('不能只写在思考里') && retryBody.includes('不能只调用工具'),
+    JSON.stringify(retryBody));
+  check('补发来源同是 graceful-inject notice', retry?.source?.kind === SOURCE_KIND && retry?.source?.form === 'notice'
+    && typeof retry?.source?.summary === 'string');
 }
 
 // ── 3. resume · 恢复时判定：interrupted 才续跑 ─────────────────────────────
@@ -647,9 +670,12 @@ const stepEnd = (turn = 1, step = 1) => ({ type: 'step/end', data: { turn, step 
   const hit = controller.onEvent(session, stepEnd(1, 12));
   await Promise.resolve();
   check('第 12 步触发一次注入', hit === true && seen.steers.length === 1, JSON.stringify({ hit, steers: seen.steers.length }));
-  check('注入正文是来源前缀 + 配置文本', seen.steers[0]?.content?.[0]?.text === NOTICE_PREFIX + '运行时改过的汇报文本', JSON.stringify(seen.steers[0]?.content));
+  check('注入正文是 system-reminder 包裹的来源前缀 + 配置文本', (seen.steers[0]?.content?.[0]?.text ?? '').startsWith('<system-reminder>\n' + NOTICE_PREFIX + '运行时改过的汇报文本')
+    && (seen.steers[0]?.content?.[0]?.text ?? '').includes(PROGRESS_REQUIREMENT), JSON.stringify(seen.steers[0]?.content));
   check('注入带自定义来源与 notice 摘要', seen.steers[0]?.source?.kind === SOURCE_KIND && seen.steers[0]?.source?.form === 'notice' && typeof seen.steers[0]?.source?.summary === 'string');
   check('只用 steer，不 cancel 不 followup', seen.cancels.length === 0 && seen.followups.length === 0 && seen.order.join(',') === 'steer', JSON.stringify({ order: seen.order, cancels: seen.cancels.length, followups: seen.followups.length }));
+  // 模型正常写出进度文字后，这一次提醒就算兑现，不再补发。
+  controller.onEvent(session, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '进度：已完成前一半。' }] } } });
   check('第 13 步不重复注入', controller.onEvent(session, stepEnd(1, 13)) === false && seen.steers.length === 1, String(seen.steers.length));
   for (let i = 14; i <= 24; i += 1) controller.onEvent(session, stepEnd(1, i));
   await Promise.resolve();
@@ -662,7 +688,7 @@ const stepEnd = (turn = 1, step = 1) => ({ type: 'step/end', data: { turn, step 
   const controller = createProgressController(ctx);
   for (let i = 1; i <= 12; i += 1) controller.onEvent(session, stepEnd(1, i));
   await Promise.resolve();
-  check('没配文本时注入默认那段', seen.steers[0]?.content?.[0]?.text === NOTICE_PREFIX + PROGRESS_TEXT, JSON.stringify(seen.steers[0]?.content));
+  check('没配文本时注入默认那段', (seen.steers[0]?.content?.[0]?.text ?? '').includes(NOTICE_PREFIX + PROGRESS_TEXT), JSON.stringify(seen.steers[0]?.content));
 }
 {
   // 计数跨回合不清零：6 步 + turn/end + 6 步 = 第 12 步触发。
@@ -745,9 +771,82 @@ const stepEnd = (turn = 1, step = 1) => ({ type: 'step/end', data: { turn, step 
     threw = error;
   }
   check('进度监听吞掉 steer 异常', threw === undefined, String(threw));
-  check('progressEvery=1 时每次 step/end 注入', steers.length === 1 && steers[0]?.content?.[0]?.text === NOTICE_PREFIX + '自定义进度', JSON.stringify(steers));
+  check('progressEvery=1 时每次 step/end 注入', steers.length === 1 && (steers[0]?.content?.[0]?.text ?? '').includes(NOTICE_PREFIX + '自定义进度'), JSON.stringify(steers));
   check('失败记一条 warn', warns.some((text) => text.includes('进度汇报注入失败')), JSON.stringify(warns));
   check('mountProgress 返回释放函数', typeof off === 'function');
+}
+
+// ── 9b. progress · 提醒提交给模型后没写出可见文字要补发，最多补 2 次 ─────────
+{
+  const { ctx, seen, agents } = makeCtx();
+  agents.set('sess-r', makeAgent({ seen }));
+  const session = { id: 'sess-r', header: {}, ownEvents: () => [] };
+  const controller = createProgressController(ctx, { progressEvery: 10 });
+  /** 只有思考和工具调用、没有可见文字的助手消息。 */
+  const onlyThought = { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'reasoning', text: '想一下' }, { type: 'tool-call', id: 'c1', name: 'read', arguments: '{}' }] } } };
+  /** 把 id 等于这条注入消息的 user/message 事件模拟为「已提交给模型」。 */
+  const committed = (message) => controller.onEvent(session, { type: 'user/message', data: message });
+  for (let i = 1; i <= 10; i += 1) controller.onEvent(session, stepEnd(1, i));
+  await Promise.resolve();
+  check('第 10 步注入首次进度请求', seen.steers.length === 1 && seen.steers[0]?.content?.[0]?.text === progressMessage().content[0].text, String(seen.steers.length));
+  check('注入后先记为等 user/message 提交（armed=false）', controller.outstanding.get('sess-r')?.armed === false && controller.outstanding.get('sess-r')?.retries === 0 && RETRY_AFTER_STEPS === 1 && MAX_RETRIES === 2, JSON.stringify(controller.outstanding.get('sess-r')));
+  controller.onEvent(session, onlyThought);
+  controller.onEvent(session, stepEnd(1, 11));
+  await Promise.resolve();
+  check('提醒还没提交给模型时不补发（steer 微任务晚于下一步认领）', seen.steers.length === 1 && controller.outstanding.get('sess-r')?.missed === 0, JSON.stringify({ n: seen.steers.length, st: controller.outstanding.get('sess-r') }));
+  committed(seen.steers[0]);
+  check('观察到自己的 user/message 后 armed', controller.outstanding.get('sess-r')?.armed === true, JSON.stringify(controller.outstanding.get('sess-r')));
+  controller.onEvent(session, onlyThought);
+  const retried = controller.onEvent(session, stepEnd(1, 12));
+  await Promise.resolve();
+  check('提交后的第一步只有思考+工具调用：该步结束补发第一次', retried === true && seen.steers.length === 2
+    && seen.steers[1]?.content?.[0]?.text === progressRetryMessage().content?.[0]?.text, JSON.stringify({ retried, n: seen.steers.length }));
+  check('补发也走 steer，不新增 cancel/followup', seen.cancels.length === 0 && seen.followups.length === 0 && seen.order.join(',') === 'steer,steer', JSON.stringify(seen.order));
+  check('补发消息未提交前同样不数步', controller.outstanding.get('sess-r')?.armed === false && controller.outstanding.get('sess-r')?.retries === 1, JSON.stringify(controller.outstanding.get('sess-r')));
+  committed(seen.steers[1]);
+  controller.onEvent(session, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '   ' }] } } });
+  controller.onEvent(session, stepEnd(1, 13));
+  await Promise.resolve();
+  check('空白文字不算汇报：提交后再补发一次', seen.steers.length === 3 && controller.outstanding.get('sess-r')?.retries === 2, JSON.stringify({ n: seen.steers.length, st: controller.outstanding.get('sess-r') }));
+  committed(seen.steers[2]);
+  controller.onEvent(session, onlyThought);
+  controller.onEvent(session, stepEnd(1, 14));
+  await Promise.resolve();
+  check('补发 2 次仍没文字：放弃并清掉待确认，不再补第 3 次', seen.steers.length === 3 && controller.outstanding.has('sess-r') === false, JSON.stringify({ n: seen.steers.length, has: controller.outstanding.has('sess-r') }));
+  check('放弃时记一条 warn', seen.warns.some((text) => text.includes('仍未产出可见文字')), JSON.stringify(seen.warns));
+  // 计数不因补发重置：第 10 步注入后清零，第 15 步时正常计数为 5。
+  controller.onEvent(session, stepEnd(1, 15));
+  check('补发不重置正常步数计数', controller.steps.get('sess-r') === 5, String(controller.steps.get('sess-r')));
+}
+{
+  const { ctx, seen, agents } = makeCtx();
+  agents.set('sess-ok', makeAgent({ seen }));
+  const session = { id: 'sess-ok', header: {}, ownEvents: () => [] };
+  const controller = createProgressController(ctx, { progressEvery: 2 });
+  controller.onEvent(session, stepEnd(1, 1));
+  controller.onEvent(session, stepEnd(1, 2));
+  await Promise.resolve();
+  controller.onEvent(session, { type: 'user/message', data: seen.steers[0] });
+  controller.onEvent(session, { type: 'assistant/message', data: { message: { content: [{ type: 'reasoning', text: 'x' }, { type: 'text', text: '进度：已注入首次请求' }] } } });
+  const again = controller.onEvent(session, stepEnd(1, 3));
+  await Promise.resolve();
+  check('出现可见文字后清掉待确认，不补发', again === false && seen.steers.length === 1 && controller.outstanding.has('sess-ok') === false, JSON.stringify({ again, n: seen.steers.length }));
+}
+{
+  // turn/end 清掉待确认：本轮已收尾，不再跨轮补发。
+  const { ctx, seen, agents } = makeCtx();
+  agents.set('sess-end', makeAgent({ seen }));
+  const session = { id: 'sess-end', header: {}, ownEvents: () => [] };
+  const controller = createProgressController(ctx, { progressEvery: 1 });
+  controller.onEvent(session, stepEnd(1, 1));
+  await Promise.resolve();
+  controller.onEvent(session, { type: 'user/message', data: seen.steers[0] });
+  controller.onEvent(session, { type: 'assistant/message', data: { message: { content: [{ type: 'reasoning', text: 'x' }] } } });
+  controller.onEvent(session, end(1, 'completed'));
+  check('turn/end 清掉待确认', controller.outstanding.has('sess-end') === false);
+  controller.onEvent(session, stepEnd(2, 1));
+  await Promise.resolve();
+  check('新的一轮只按正常步数触发', seen.steers.length === 2 && (seen.steers[1]?.content?.[0]?.text ?? '').includes(NOTICE_PREFIX + PROGRESS_TEXT), String(seen.steers.length));
 }
 
 // ── 14. apply · 装配面：开关决定注册哪些监听，没有按钮端点 ────────────────
@@ -809,7 +908,7 @@ function makePluginCtx() {
   check('只开 progress：第 1 步不注入', steers.length === 0, String(steers.length));
   listener.handler({ id: 'sess-int', header: {}, ownEvents: () => [] }, stepEnd(1, 2));
   await Promise.resolve();
-  check('只开 progress：第 2 步按配置注入', steers.length === 1 && steers[0]?.content?.[0]?.text === NOTICE_PREFIX + '集成测试汇报', JSON.stringify(steers[0]?.content));
+  check('只开 progress：第 2 步按配置注入', steers.length === 1 && (steers[0]?.content?.[0]?.text ?? '').includes(NOTICE_PREFIX + '集成测试汇报'), JSON.stringify(steers[0]?.content));
   check('只开 progress：不注册任何端点', routes.length === 0, JSON.stringify(routes.map((route) => route.path)));
 }
 {

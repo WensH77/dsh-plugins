@@ -1,7 +1,7 @@
 {
   "name": "dsh-plugin-graceful-inject",
-  "version": "0.11.0",
-  "description": "优雅注入：两个可插拔的注入功能，各自有开关——resume（崩溃/被强杀/正常重启后本轮没跑完的会话自动续跑；宿主启动时扫描上次运行中的会话并后台接管，不需要先点开）与 progress（每 12 步用 steer 注入进度汇报请求，模型在同一段对话里直接回复进度，不打断当前步骤）",
+  "version": "0.12.0",
+  "description": "优雅注入：两个可插拔的注入功能，各自有开关——resume（崩溃/被强杀/正常重启后本轮没跑完的会话自动续跑；宿主启动时扫描上次运行中的会话并后台接管，不需要先点开）与 progress（每 12 步用 steer 注入 system-reminder 形式的进度汇报请求；下一步没写出可见文字就补发，最多 2 次；不打断当前步骤）",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
