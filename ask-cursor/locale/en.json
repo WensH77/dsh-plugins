@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Question cursor halo",
+    "description": "Draws a blue pulsing ring around the pointer while ask_user_question waits for an answer. It stays until the question is answered, cancelled, or the plugin stops. macOS only; approval, plan review, and the CUA first-use notice are not affected, and the system pointer is not changed."
+  }
+}

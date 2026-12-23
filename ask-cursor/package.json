@@ -1,0 +1,38 @@
+{
+  "name": "dsh-plugin-ask-cursor",
+  "version": "0.1.0",
+  "description": "ask_user_question 等待回答时，在本机鼠标周围画蓝色脉冲环；不回答会持续显示，仅 macOS，不修改系统指针。",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "lib",
+    "bin",
+    "helper",
+    "scripts",
+    "locale",
+    "icon.svg",
+    "cordis.patch.yml",
+    "README.md",
+    "CHANGELOG.md"
+  ],
+  "license": "MIT",
+  "repository": "WensH77/dsh-plugins#path:ask-cursor",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "dsh": "^0.3.0-rc.4"
+  },
+  "scripts": {
+    "build:helper": "node scripts/build-helper.mjs",
+    "test": "node test/smoke.mjs"
+  }
+}
