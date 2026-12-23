@@ -19,8 +19,9 @@
 - 修复 `step/end` 后紧接异常收尾时 `turn/end` 早于注入微任务落下、微任务仍把 `steer` 发出去
   的竞态：`turn/end` 同时清掉排队中的注入，微任务执行前再校验消息 id 归属，过期就不 steer。
 - 修正常被误解的投递时序：`steer` 的微任务晚于下一步 `preStep` 对 inbox 的认领，`step/end` N
-  的注入通常在 step N+2 才以 `user/message` 提交给模型；若 N 是回合最后一步（没有工具调用），
-  宿主会先 `await` turn-stopping 的串行通知，微任务得以先插入 inbox，提醒在 N+1 被认领。
+  的注入通常在 step N+2 才以 `user/message` 提交给模型；例外：若 `step/end` 之后宿主会
+  `await` 一次串行通知（`turnEnds && inbox.nextStep.length === 0` 时的 turn-stopping，常见于
+  回合最后一步且当时 next-step 队列为空），微任务得以先插入 inbox，提醒在 N+1 被认领。
   补发判定以 `user/message` 提交事件为起点，避免把模型还没看到提醒的那一步误判成「没汇报」
   而重复催。
 - 测试新增 32 项（147 → 179）：system-reminder 包裹与摘要、`user/message` 提交后才计步、

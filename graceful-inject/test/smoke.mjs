@@ -882,7 +882,9 @@ const stepEnd = (turn = 1, step = 1) => ({ type: 'step/end', data: { turn, step 
   controller.onEvent(session, stepEnd(1, 2));
   controller.onEvent(session, stepEnd(1, 3));
   await Promise.resolve();
-  check('同一会话连续 step/end 只排一条注入', seen.steers.length === 1, String(seen.steers.length));
+  check('同一会话连续 step/end 只排一条注入，成功排上后才清零计数',
+    seen.steers.length === 1 && controller.steps.get('sess-burst') === 0 && controller.outstanding.has('sess-burst') === true,
+    JSON.stringify({ n: seen.steers.length, steps: controller.steps.get('sess-burst'), out: controller.outstanding.has('sess-burst') }));
 }
 {
   // 注入后一直看不到自己的 user/message（例如被取消清掉 inbox）：等够步数就放弃，不堵住后续周期。

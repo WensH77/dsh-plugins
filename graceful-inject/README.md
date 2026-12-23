@@ -175,9 +175,10 @@ Session；seed 不发 `session/event`。所以在事件流上永远抓不到 `in
    inbox 事件，被宿主的「append 进行中不可重入」保护拒绝。真正注入放在 `queueMicrotask` 里，
    等本次发布调用栈退出后执行。注意实际投递时点：宿主在 `step/end` 之后会同步开始下一步的
    `preStep`，并先认领当时还空着的 inbox，轮到微任务执行时已经晚了。所以 `step/end` N 注入的
-   消息通常要到 step N+2 的 `user/message` 才提交给模型（0.12.0 在 session-5ce2bfa3 日志实证）；
-   例外是 N 恰好是回合最后一步（没有工具调用）：宿主会先 `await` 一次 turn-stopping 的串行通知，
-   微任务得在期间插入 inbox，提醒在 N+1 就被认领。异常收尾时 `turn/end` 可能先于微任务同步落下，
+   消息通常要到 step N+2 的 `user/message` 才提交给模型（0.12.0 在 session-5ce2bfa3 日志实证）。
+   例外：若 `step/end` 之后宿主会 `await` 一次串行通知（`turnEnds && inbox.nextStep.length === 0`
+   时的 turn-stopping，常见于回合最后一步且当时 next-step 队列为空），微任务得在 await 期间先
+   插入 inbox，提醒就在 N+1 被认领。异常收尾时 `turn/end` 可能先于微任务同步落下，
    所以 `turn/end` 会把排队中的注入一并作废，微任务执行前也再校验消息 id 归属，绝不 steer 过期提醒。
 8. **补发**：观察到自己的 `user/message`（同消息 id）提交给模型后，记这个会话「待确认」；下一步的
    `assistant/message` 里若出现非空 text 块（面向用户的文字），就清掉待确认。若没有，就在
@@ -233,7 +234,7 @@ dsh plugin --profile web add ./graceful-inject
 - **自动进度汇报只对当前活着的 Agent 生效**：会话没有活跃 Agent 时步骤事件不会发生，也就
   不会注入；插件不保留跨进程的步数，重启后从 0 开始数。
 - 进度汇报告诉模型「汇报后继续」，是否确实继续由模型判断；插件不再用 `followup` 强制续跑。
-  是否写出可见文字也由模型判断：插件只在 `${user/message 提交}` 后的下一步没看到 text 块时
+  是否写出可见文字也由模型判断：插件只在 `user/message` 提交后的下一步没看到 text 块时
   补发最多 2 次，仍没有就等下一周期；`turn/end` 会作废排队中的注入与待确认。
 - 0.11.0 已删除标题栏秒表按钮、浏览器端 `lib/client.js`、`/graceful-inject/state` 与
   `/graceful-inject/supervise` 端点。

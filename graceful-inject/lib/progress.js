@@ -15,9 +15,10 @@
  * 投递时序：`session/event` 是 append 提交后的同步广播，回调里直接 `agent.steer` 会重入
  * append，所以注入放在微任务里；而宿主在 `step/end` 之后会同步走下一步的 `preStep` 并先把
  * 当时为空的 inbox 认领掉，微任务才轮到。于是注入的消息通常要到**再下一步**才以
- * `user/message` 出现在会话里（step/end N 触发 → step N+2 的 user/message）；若 N 是回合的
- * 最后一步（没有任何工具调用），宿主会先 `await` 一次 turn-stopping 的串行通知，微任务得以
- * 先插入 inbox，提醒会在 N+1 被认领。异常路径里 `turn/end` 可能先于微任务同步落下，所以
+ * `user/message` 出现在会话里（step/end N 触发 → 通常 step N+2 的 user/message）。例外：若
+ * `step/end` 后宿主会 `await` 一次串行通知（`turnEnds && nextStep.length === 0` 时的
+ * turn-stopping，常见于回合最后一步且 inbox 为空），微任务得以在 await 期间先插入 inbox，
+ * 提醒会在 N+1 被认领。异常路径里 `turn/end` 可能先于微任务同步落下，所以
  * `turn/end` 会把排队中的注入一并作废，微任务执行前也再校验消息归属，绝不 steer 一条过期提醒。
  * 补发的判定因此从观察到自己的 `user/message` 开始，不能从注入调用开始数，否则会把还没轮到
  * 模型的那一步误判成「模型没有汇报」而重复催。
@@ -137,7 +138,7 @@ function createProgressController(ctx, options = {}) {
     pending.set(sessionId, message);
     outstanding.set(sessionId, { id: message.id, armed: false, missed: 0, unarmed: 0, retries });
     queueMicrotask(() => {
-      // 微任务跑之前这条注入可能已经被作废（turn/end 收尾、插件重载）：绝不能再 steer。
+      // 微任务跑之前这条注入可能已经被 turn/end 收尾作废：绝不能再 steer。
       if (pending.get(sessionId) !== message) return;
       pending.delete(sessionId);
       const current = outstanding.get(sessionId);
